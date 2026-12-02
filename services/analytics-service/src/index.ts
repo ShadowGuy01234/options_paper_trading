@@ -176,7 +176,7 @@ async function main(): Promise<void> {
       }
       for (const pt of body.daily ?? []) {
         if (pt.value > 0) {
-          liveAggregator.ingestTick(sym, pt.value, pt.ts, 1_000_000);
+          liveAggregator.ingestDailyTick(sym, pt.value, pt.ts, 1_000_000);
         }
       }
       for (const pt of body.intraday ?? []) {

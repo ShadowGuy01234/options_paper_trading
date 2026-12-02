@@ -31,6 +31,10 @@ export class CandleAggregator {
     return this.series.get(this.key(symbol, tf)) ?? [];
   }
 
+  ingestDailyTick(symbol: string, price: number, tsSeconds: number, volumeDelta = 0): void {
+    this.ingestForTimeframe(symbol, '1D', price, tsSeconds, volumeDelta);
+  }
+
   ingestTick(
     symbol: string,
     price: number,
