@@ -1,0 +1,191 @@
+import Fastify from 'fastify';
+import { Redis } from 'ioredis';
+import pg from 'pg';
+import { z } from 'zod';
+import {
+  CreateOrderSchema,
+  REDIS_KEYS,
+  type TickEnvelope,
+  type TradingMode
+} from '@paper-trade/shared';
+import { PriceCache } from './priceCache.js';
+import { TriggerIndex } from './triggerIndex.js';
+import { LedgerService, TradingError } from './ledgerService.js';
+
+const PORT = Number(process.env.PORT ?? 4003);
+const REDIS_URL = process.env.REDIS_URL ?? 'redis://localhost:6379';
+const DATABASE_URL =
+  process.env.DATABASE_URL ?? 'postgres://paper_trade:paper_trade_secret@localhost:5432/paper_trade';
+const STREAM_GROUP = 'trading_group';
+const STREAM_CONSUMER = 'trading-1';
+
+const ResetSchema = z.object({
+  mode: z.enum(['LIVE', 'REPLAY']),
+  initialCapital: z.number().positive().max(1_000_000_000).optional()
+});
+
+async function main(): Promise<void> {
+  const app = Fastify({ logger: true });
+  const redis = new Redis(REDIS_URL);
+  const streamRedis = new Redis(REDIS_URL);
+  const pool = new pg.Pool({ connectionString: DATABASE_URL });
+
+  const priceCache = new PriceCache();
+  const triggerIndex = new TriggerIndex();
+  const ledger = new LedgerService(pool, redis, priceCache, triggerIndex);
+  let ticksProcessed = 0;
+
+  await ledger.hydrateTriggers().catch((err) => {
+    app.log.warn({ err }, 'Trigger hydration skipped on initial boot');
+  });
+
+  try {
+    await streamRedis.xgroup('CREATE', REDIS_KEYS.STREAM_TICKS, STREAM_GROUP, '$', 'MKSTREAM');
+  } catch (err) {
+    if (!(err as Error).message.includes('BUSYGROUP')) {
+      app.log.warn({ err }, 'xgroup init note');
+    }
+  }
+
+  let running = true;
+  const consumeLoop = async () => {
+    while (running) {
+      try {
+        const entries = (await streamRedis.xreadgroup(
+          'GROUP',
+          STREAM_GROUP,
+          STREAM_CONSUMER,
+          'COUNT',
+          '50',
+          'BLOCK',
+          '1500',
+          'STREAMS',
+          REDIS_KEYS.STREAM_TICKS,
+          '>'
+        )) as Array<[string, Array<[string, string[]]>]> | null;
+
+        if (!entries) continue;
+        for (const [, messages] of entries) {
+          for (const [msgId, fields] of messages) {
+            const rawData = fields[1];
+            if (rawData) {
+              const envelope = JSON.parse(rawData) as TickEnvelope;
+              const updatedKeys = priceCache.ingestEnvelope(envelope);
+              ticksProcessed++;
+              for (const k of updatedKeys) {
+                const quote = priceCache.getQuote(k);
+                if (!quote) continue;
+                const matches = triggerIndex.evaluate(k, quote.price);
+                for (const m of matches) {
+                  await ledger.executeTriggerWatch(m.watch, m.fillPrice).catch((err) => {
+                    app.log.error({ err: (err as Error).message, watchId: m.watch.watchId }, 'Trigger fill failed');
+                  });
+                }
+              }
+            }
+            await streamRedis.xack(REDIS_KEYS.STREAM_TICKS, STREAM_GROUP, msgId);
+          }
+        }
+      } catch (err) {
+        app.log.warn({ err: (err as Error).message }, 'Trading stream consumer retry');
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+  };
+  void consumeLoop();
+
+  const expirySweepTimer = setInterval(() => {
+    void ledger.settleExpiredPositions().catch(() => undefined);
+  }, 60_000);
+
+  app.setErrorHandler((error, _req, reply) => {
+    if (error instanceof TradingError) {
+      return reply.status(error.statusCode).send({ error: error.message });
+    }
+    const msg = error instanceof Error ? error.message : String(error);
+    return reply.status(500).send({ error: msg });
+  });
+
+  app.get('/healthz', async () => ({ ok: true, service: 'trading-engine' }));
+  app.get('/readyz', async (_req, reply) => {
+    try {
+      await redis.ping();
+      await pool.query('SELECT 1');
+      return { ok: true };
+    } catch (err) {
+      return reply.status(503).send({ ok: false, error: (err as Error).message });
+    }
+  });
+  app.get('/metrics', async () => ({
+    service: 'trading-engine',
+    ticksProcessed,
+    activeWatches: triggerIndex.size()
+  }));
+
+  const parseMode = (m?: string): TradingMode => (m === 'LIVE' ? 'LIVE' : 'REPLAY');
+
+  app.get<{ Querystring: { mode?: string } }>('/account', async (req) =>
+    ledger.getAccount(parseMode(req.query.mode))
+  );
+
+  app.post('/account/reset', async (req, reply) => {
+    const parsed = ResetSchema.safeParse(req.body);
+    if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() });
+    return ledger.resetAccount(parsed.data.mode, parsed.data.initialCapital);
+  });
+
+  app.get<{ Querystring: { mode?: string } }>('/orders', async (req) =>
+    ledger.listOrders(parseMode(req.query.mode))
+  );
+
+  app.post('/orders', async (req, reply) => {
+    const parsed = CreateOrderSchema.safeParse(req.body);
+    if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() });
+    return ledger.placeOrder(parsed.data);
+  });
+
+  app.delete<{ Params: { id: string } }>('/orders/:id', async (req) =>
+    ledger.cancelOrder(req.params.id)
+  );
+
+  app.get<{ Querystring: { mode?: string } }>('/positions', async (req) =>
+    ledger.listPositions(parseMode(req.query.mode))
+  );
+
+  app.post<{ Params: { key: string }; Querystring: { mode?: string } }>(
+    '/positions/:key/square-off',
+    async (req) => ledger.squareOffPosition(parseMode(req.query.mode), decodeURIComponent(req.params.key))
+  );
+
+  app.post<{ Body: { mode?: string } }>('/positions/flatten', async (req) => {
+    const mode = parseMode(req.body?.mode);
+    const open = await ledger.listPositions(mode);
+    for (const p of open) {
+      await ledger.squareOffPosition(mode, p.instrumentKey);
+    }
+    return ledger.getAccount(mode);
+  });
+
+  app.get<{ Querystring: { mode?: string } }>('/executions', async (req) =>
+    ledger.listExecutions(parseMode(req.query.mode))
+  );
+
+  const shutdown = async () => {
+    running = false;
+    clearInterval(expirySweepTimer);
+    await app.close();
+    redis.disconnect();
+    streamRedis.disconnect();
+    await pool.end();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+
+  await app.listen({ port: PORT, host: '0.0.0.0' });
+}
+
+main().catch((err) => {
+  console.error('[trading-engine] Fatal:', err);
+  process.exit(1);
+});
