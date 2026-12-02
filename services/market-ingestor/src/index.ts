@@ -1,0 +1,240 @@
+import Fastify from 'fastify';
+import { Redis } from 'ioredis';
+import pg from 'pg';
+import {
+  REDIS_KEYS,
+  ReplayControlSchema,
+  type TickEnvelope
+} from '@paper-trade/shared';
+import { NseAdapter } from './nseAdapter.js';
+import { MacroPoller } from './macroPoller.js';
+import { ReplayDriver } from './replayDriver.js';
+
+const PORT = Number(process.env.PORT ?? 4001);
+const REDIS_URL = process.env.REDIS_URL ?? 'redis://localhost:6379';
+const DATABASE_URL =
+  process.env.DATABASE_URL ?? 'postgres://paper_trade:paper_trade_secret@localhost:5432/paper_trade';
+const NSE_POLL_INTERVAL_MS = Number(process.env.NSE_POLL_INTERVAL_MS ?? 3500);
+const MACRO_POLL_INTERVAL_MS = Number(process.env.MACRO_POLL_INTERVAL_MS ?? 45000);
+
+const SUBSCRIBED_CHAINS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY'];
+
+async function publishEnvelope(redis: Redis, envelope: TickEnvelope): Promise<void> {
+  const serialized = JSON.stringify(envelope);
+  await redis.xadd(
+    REDIS_KEYS.STREAM_TICKS,
+    'MAXLEN',
+    '~',
+    String(REDIS_KEYS.STREAM_MAX_LEN),
+    '*',
+    'data',
+    serialized
+  );
+
+  if (envelope.type === 'INDICES') {
+    await redis.set(REDIS_KEYS.CACHE_INDICES, serialized, 'EX', 60);
+  } else if (envelope.type === 'MACRO') {
+    await redis.set(REDIS_KEYS.CACHE_MACRO, serialized, 'EX', 180);
+    await redis.publish(REDIS_KEYS.PUBSUB_MACRO, serialized);
+  }
+}
+
+async function main(): Promise<void> {
+  const app = Fastify({ logger: true });
+  const redis = new Redis(REDIS_URL);
+  const pool = new pg.Pool({ connectionString: DATABASE_URL });
+  const nse = new NseAdapter();
+  const macroPoller = new MacroPoller();
+  const replay = new ReplayDriver();
+
+  let liveSeq = 1;
+  let lastLiveRecordMs = 0;
+  let metricsCount = 0;
+
+  await replay.loadFromDb(pool).catch((err) => {
+    app.log.warn({ err }, 'No initial replay snapshots loaded yet');
+  });
+  await redis.set(REDIS_KEYS.CACHE_REPLAY_STATUS, JSON.stringify(replay.getStatus()));
+
+  const syncReplayStatus = async () => {
+    await redis.set(REDIS_KEYS.CACHE_REPLAY_STATUS, JSON.stringify(replay.getStatus()));
+  };
+
+  app.get('/healthz', async () => ({ ok: true, service: 'market-ingestor' }));
+
+  app.get('/readyz', async (_req, reply) => {
+    try {
+      await redis.ping();
+      await pool.query('SELECT 1');
+      return { ok: true, nseBreaker: nse.breaker.getState(), macroBreaker: macroPoller.breaker.getState() };
+    } catch (err) {
+      return reply.status(503).send({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/metrics', async () => ({
+    service: 'market-ingestor',
+    ticksPublished: metricsCount,
+    replayStatus: replay.getStatus(),
+    nseBreaker: nse.breaker.getState(),
+    macroBreaker: macroPoller.breaker.getState()
+  }));
+
+  app.get('/replay/status', async () => replay.getStatus());
+
+  app.post('/replay/control', async (req, reply) => {
+    const parsed = ReplayControlSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: parsed.error.flatten() });
+    }
+    const { mode, action, speed, sessionDate } = parsed.data;
+    if (sessionDate) {
+      await replay.loadFromDb(pool, sessionDate);
+    }
+    if (mode) replay.setMode(mode);
+    if (speed) replay.setSpeed(speed);
+    if (action === 'PLAY') replay.setPlaying(true);
+    if (action === 'PAUSE') replay.setPlaying(false);
+    if (action === 'RESTART') replay.restart();
+    if (action === 'STEP') {
+      const batch = replay.step();
+      for (const env of batch) {
+        await publishEnvelope(redis, env);
+        metricsCount++;
+      }
+    }
+    await syncReplayStatus();
+    return replay.getStatus();
+  });
+
+  // Live vs Replay Tick Loop
+  let tickTimer: NodeJS.Timeout | null = null;
+  const runTickLoop = async (): Promise<void> => {
+    const status = replay.getStatus();
+    try {
+      if (status.mode === 'REPLAY') {
+        if (status.isPlaying) {
+          if (status.totalSeq === 0) {
+            await replay.loadFromDb(pool).catch(() => undefined);
+          }
+          const batch = replay.step();
+          for (const env of batch) {
+            await publishEnvelope(redis, env);
+            metricsCount++;
+          }
+          await syncReplayStatus();
+        }
+      } else {
+        const marketStatus = await nse.fetchMarketStatus().catch(() => ({
+          isCashMarketOpen: false,
+          tradeDate: new Date().toISOString()
+        }));
+        const mode = marketStatus.isCashMarketOpen ? 'LIVE' : 'CLOSED';
+        const nowIso = new Date().toISOString();
+
+        const indices = await nse.fetchAllIndices();
+        const idxEnvelope: TickEnvelope = {
+          type: 'INDICES',
+          symbol: 'ALL',
+          mode,
+          sourceTimestamp: marketStatus.tradeDate || nowIso,
+          ingestedAt: nowIso,
+          isStale: false,
+          payload: indices
+        };
+        await publishEnvelope(redis, idxEnvelope);
+        metricsCount++;
+
+        const chainPayloads: Array<{ sym: string; data: unknown }> = [];
+        for (const sym of SUBSCRIBED_CHAINS) {
+          try {
+            const chain = await nse.fetchOptionChain(sym);
+            const env: TickEnvelope = {
+              type: 'CHAIN',
+              symbol: sym,
+              mode,
+              sourceTimestamp: nowIso,
+              ingestedAt: nowIso,
+              isStale: false,
+              payload: chain
+            };
+            await publishEnvelope(redis, env);
+            chainPayloads.push({ sym, data: chain });
+            metricsCount++;
+          } catch (err) {
+            app.log.warn({ sym, err: (err as Error).message }, 'Chain fetch failed');
+          }
+        }
+
+        // Persist live market session snapshots for future Replay
+        if (marketStatus.isCashMarketOpen && Date.now() - lastLiveRecordMs >= 3000) {
+          lastLiveRecordMs = Date.now();
+          const today = nowIso.slice(0, 10);
+          const seq = liveSeq++;
+          await pool.query(
+            `INSERT INTO replay_snapshots (session_date, seq, recorded_at, payload_type, symbol, payload)
+             VALUES ($1::date, $2, $3::timestamptz, 'INDICES', 'ALL', $4::jsonb)
+             ON CONFLICT DO NOTHING`,
+            [today, seq, nowIso, JSON.stringify(indices)]
+          );
+          for (const c of chainPayloads) {
+            await pool.query(
+              `INSERT INTO replay_snapshots (session_date, seq, recorded_at, payload_type, symbol, payload)
+               VALUES ($1::date, $2, $3::timestamptz, 'CHAIN', $4, $5::jsonb)
+               ON CONFLICT DO NOTHING`,
+              [today, seq, nowIso, c.sym, JSON.stringify(c.data)]
+            );
+          }
+        }
+      }
+    } catch (err) {
+      app.log.error({ err: (err as Error).message }, 'Tick loop iteration error');
+    } finally {
+      const cur = replay.getStatus();
+      const delayMs =
+        cur.mode === 'REPLAY' ? Math.max(250, Math.floor(2000 / cur.speed)) : NSE_POLL_INTERVAL_MS;
+      tickTimer = setTimeout(runTickLoop, delayMs);
+    }
+  };
+
+  // 24/7 Macro & Gift Nifty Loop
+  const runMacroLoop = async (): Promise<void> => {
+    try {
+      const macro = await macroPoller.fetchMacroSnapshot(nse);
+      const env: TickEnvelope = {
+        type: 'MACRO',
+        symbol: 'GLOBAL',
+        mode: replay.getStatus().mode,
+        sourceTimestamp: macro.sourceTimestamp,
+        ingestedAt: macro.ingestedAt,
+        isStale: macro.isStale,
+        payload: macro
+      };
+      await publishEnvelope(redis, env);
+    } catch (err) {
+      app.log.warn({ err: (err as Error).message }, 'Macro poll failed');
+    }
+  };
+
+  await runMacroLoop();
+  const macroTimer = setInterval(runMacroLoop, MACRO_POLL_INTERVAL_MS);
+  tickTimer = setTimeout(runTickLoop, 200);
+
+  const shutdown = async () => {
+    if (tickTimer) clearTimeout(tickTimer);
+    clearInterval(macroTimer);
+    await app.close();
+    redis.disconnect();
+    await pool.end();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+
+  await app.listen({ port: PORT, host: '0.0.0.0' });
+}
+
+main().catch((err) => {
+  console.error('[market-ingestor] Fatal:', err);
+  process.exit(1);
+});

@@ -1,0 +1,253 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-paper_trade}
+      POSTGRES_USER: ${POSTGRES_USER:-paper_trade}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-paper_trade_secret}
+    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "max_connections=100", "-c", "wal_level=replica"]
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    networks:
+      - paper_trade_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-paper_trade} -d ${POSTGRES_DB:-paper_trade}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "384mb", "--maxmemory-policy", "allkeys-lru", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    networks:
+      - paper_trade_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  market-ingestor:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: market-ingestor
+    restart: unless-stopped
+    environment:
+      SERVICE_NAME: market-ingestor
+      PORT: 4001
+      NODE_OPTIONS: --max-old-space-size=200
+      DATABASE_URL: postgres://${POSTGRES_USER:-paper_trade}:${POSTGRES_PASSWORD:-paper_trade_secret}@postgres:5432/${POSTGRES_DB:-paper_trade}
+      REDIS_URL: redis://redis:6379
+      NSE_POLL_INTERVAL_MS: ${NSE_POLL_INTERVAL_MS:-3500}
+      MACRO_POLL_INTERVAL_MS: ${MACRO_POLL_INTERVAL_MS:-45000}
+      DEFAULT_MODE: ${DEFAULT_MODE:-REPLAY}
+      REPLAY_DEFAULT_SPEED: ${REPLAY_DEFAULT_SPEED:-1}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - paper_trade_net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4001/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  analytics-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: analytics-service
+    restart: unless-stopped
+    environment:
+      SERVICE_NAME: analytics-service
+      PORT: 4002
+      NODE_OPTIONS: --max-old-space-size=320
+      DATABASE_URL: postgres://${POSTGRES_USER:-paper_trade}:${POSTGRES_PASSWORD:-paper_trade_secret}@postgres:5432/${POSTGRES_DB:-paper_trade}
+      REDIS_URL: redis://redis:6379
+      RISK_FREE_RATE: ${RISK_FREE_RATE:-0.068}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - paper_trade_net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4002/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+
+  trading-engine:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: trading-engine
+    restart: unless-stopped
+    environment:
+      SERVICE_NAME: trading-engine
+      PORT: 4003
+      NODE_OPTIONS: --max-old-space-size=320
+      DATABASE_URL: postgres://${POSTGRES_USER:-paper_trade}:${POSTGRES_PASSWORD:-paper_trade_secret}@postgres:5432/${POSTGRES_DB:-paper_trade}
+      REDIS_URL: redis://redis:6379
+      INITIAL_VIRTUAL_CAPITAL: ${INITIAL_VIRTUAL_CAPITAL:-1000000}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - paper_trade_net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4003/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+
+  ai-copilot:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: ai-copilot
+    restart: unless-stopped
+    environment:
+      SERVICE_NAME: ai-copilot
+      PORT: 4004
+      NODE_OPTIONS: --max-old-space-size=200
+      DATABASE_URL: postgres://${POSTGRES_USER:-paper_trade}:${POSTGRES_PASSWORD:-paper_trade_secret}@postgres:5432/${POSTGRES_DB:-paper_trade}
+      REDIS_URL: redis://redis:6379
+      ANALYTICS_URL: http://analytics-service:4002
+      AI_PROVIDER: ${AI_PROVIDER:-gemini}
+      AI_MODEL: ${AI_MODEL:-gemini-2.5-flash}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      AI_TIMEOUT_MS: ${AI_TIMEOUT_MS:-25000}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      analytics-service:
+        condition: service_healthy
+    networks:
+      - paper_trade_net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4004/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  api-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: api-gateway
+    restart: unless-stopped
+    environment:
+      SERVICE_NAME: api-gateway
+      PORT: 4000
+      NODE_OPTIONS: --max-old-space-size=200
+      REDIS_URL: redis://redis:6379
+      MARKET_INGESTOR_URL: http://market-ingestor:4001
+      ANALYTICS_URL: http://analytics-service:4002
+      TRADING_ENGINE_URL: http://trading-engine:4003
+      AI_COPILOT_URL: http://ai-copilot:4004
+      APP_USERNAME: ${APP_USERNAME:-trader}
+      APP_PASSWORD: ${APP_PASSWORD:-papertrade-dev}
+      JWT_SECRET: ${JWT_SECRET:-dev-only-jwt-secret-change-for-production-oracle-vps}
+    depends_on:
+      redis:
+        condition: service_healthy
+      market-ingestor:
+        condition: service_healthy
+      analytics-service:
+        condition: service_healthy
+      trading-engine:
+        condition: service_healthy
+      ai-copilot:
+        condition: service_healthy
+    networks:
+      - paper_trade_net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4000/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  caddy:
+    build:
+      context: .
+      dockerfile: caddy/Dockerfile
+    restart: unless-stopped
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+    networks:
+      - paper_trade_net
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+
+networks:
+  paper_trade_net:
+    driver: bridge
+
+volumes:
+  pg_data:
+  redis_data:
+  caddy_data:
+  caddy_config:
