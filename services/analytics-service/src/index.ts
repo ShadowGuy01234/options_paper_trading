@@ -249,6 +249,7 @@ async function main(): Promise<void> {
         await redis.set(REDIS_KEYS.cacheChain(analytics.symbol, analytics.expiry), serialized, 'EX', 120);
       }
       await redis.set(REDIS_KEYS.cacheChain(analytics.symbol, 'latest'), serialized, 'EX', 120);
+      await redis.publish(REDIS_KEYS.PUBSUB_CHAIN, serialized);
     }
   };
 

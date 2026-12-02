@@ -7,6 +7,8 @@ export const REDIS_KEYS = {
   PUBSUB_ORDERS: 'pubsub:orders',
   PUBSUB_AI_ALERTS: 'pubsub:ai_alerts',
   PUBSUB_MACRO: 'pubsub:macro',
+  PUBSUB_INDICES: 'pubsub:indices',
+  PUBSUB_CHAIN: 'pubsub:chain',
 
   CACHE_INDICES: 'cache:indices',
   CACHE_MACRO: 'cache:macro',

@@ -33,6 +33,7 @@ async function publishEnvelope(redis: Redis, envelope: TickEnvelope): Promise<vo
 
   if (envelope.type === 'INDICES') {
     await redis.set(REDIS_KEYS.CACHE_INDICES, serialized, 'EX', 60);
+    await redis.publish(REDIS_KEYS.PUBSUB_INDICES, serialized);
   } else if (envelope.type === 'MACRO') {
     await redis.set(REDIS_KEYS.CACHE_MACRO, serialized, 'EX', 180);
     await redis.publish(REDIS_KEYS.PUBSUB_MACRO, serialized);
