@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-03  
 **Target Directory:** `d:\repo\New folder\new repo`  
-**Deployment Target:** Oracle VPS (`amd64` / `arm64`, Docker Compose over private network)  
+**Deployment Target:** Oracle Cloud Always Free Ampere A1 (`linux/arm64`, 2 OCPUs / 12 GB RAM, Docker Compose over private network)  
 **Primary Purpose:** Personal single-user options & equity paper trading platform engineered to showcase low-latency request handling, event-driven microservice architecture, Black-Scholes options analytics, and AI-assisted trading workflows.
 
 ---
@@ -56,11 +56,11 @@ new repo/
 ### 1.4 Security, Health & Oracle VPS Resource Budget
 - **Single-User Auth:** `api-gateway` enforces a single-user signed JWT (or Bearer token login via `POST /api/auth/login` against `APP_USERNAME`/`APP_PASSWORD_HASH` in `.env`) on all HTTP routes (except `/healthz`) and on WebSocket handshake.
 - **Observability:** Every service exposes `/healthz` (process alive), `/readyz` (Redis/Postgres connectivity verified), and `/metrics` (request p50/p95, cache hit rate, Redis lag).
-- **Resource Limits (`docker-compose.yml`):** Designed for ~`900 MB`–`1.2 GB` combined RAM on Oracle VPS (`amd64` or `arm64` Ampere):
-  - `postgres`: `256 MB` limit (`shared_buffers=64MB`, WAL enabled)
-  - `redis`: `128 MB` limit (`maxmemory 96mb`, `allkeys-lru` for caches; streams explicitly bounded)
-  - Each Node service: `--max-old-space-size=160` (`256 MB` container limit for `analytics-service`/`trading-engine`, `192 MB` for others)
-  - `caddy`: `64 MB` limit
+- **Resource Limits (`docker-compose.yml`):** Tuned for Oracle Cloud Always Free Ampere A1 (`linux/arm64`, 2 OCPUs / 12 GB RAM) using multi-arch Alpine/Slim images (`node:22-alpine`, `postgres:16-alpine`, `redis:7-alpine`, `caddy:2-alpine`) with zero x86-only native addons (~`2.5 GB` total ceiling, leaving ample headroom for optional local Ollama):
+  - `postgres`: `1024 MB` limit (`shared_buffers=256MB`, WAL enabled)
+  - `redis`: `512 MB` limit (`maxmemory 384mb`, `allkeys-lru` for caches; streams explicitly bounded)
+  - Each Node service: `--max-old-space-size=320` (`384 MB` container limit for `analytics-service`/`trading-engine`, `256 MB` for `api-gateway`/`market-ingestor`/`ai-copilot`)
+  - `caddy`: `128 MB` limit
 
 ---
 
