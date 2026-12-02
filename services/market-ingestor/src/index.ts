@@ -18,6 +18,15 @@ const NSE_POLL_INTERVAL_MS = Number(process.env.NSE_POLL_INTERVAL_MS ?? 3500);
 const MACRO_POLL_INTERVAL_MS = Number(process.env.MACRO_POLL_INTERVAL_MS ?? 45000);
 
 const SUBSCRIBED_CHAINS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY'];
+const BACKFILL_INDICES = ['NIFTY 50', 'NIFTY BANK', 'NIFTY FIN SERVICE'];
+
+function parseNseIstTimestampIso(raw: string | undefined): string {
+  if (!raw) return new Date().toISOString();
+  const parsed = Date.parse(`${raw.trim()} GMT+0530`);
+  if (!Number.isNaN(parsed)) return new Date(parsed).toISOString();
+  const fallback = Date.parse(raw);
+  return Number.isNaN(fallback) ? new Date().toISOString() : new Date(fallback).toISOString();
+}
 
 async function publishEnvelope(redis: Redis, envelope: TickEnvelope): Promise<void> {
   const serialized = JSON.stringify(envelope);
@@ -92,7 +101,12 @@ async function main(): Promise<void> {
     if (sessionDate) {
       await replay.loadFromDb(pool, sessionDate);
     }
-    if (mode) replay.setMode(mode);
+    if (mode) {
+      replay.setMode(mode);
+      if (mode === 'LIVE') {
+        void backfillLatestNse();
+      }
+    }
     if (speed) replay.setSpeed(speed);
     if (action === 'PLAY') replay.setPlaying(true);
     if (action === 'PAUSE') replay.setPlaying(false);
@@ -107,6 +121,33 @@ async function main(): Promise<void> {
     await syncReplayStatus();
     return replay.getStatus();
   });
+
+  // Backfill latest real NSE 1D intraday + 1Y daily session points
+  const backfillLatestNse = async (): Promise<void> => {
+    for (const sym of BACKFILL_INDICES) {
+      try {
+        const [intraday, daily] = await Promise.all([
+          nse.fetchIndexIntraday(sym, '1D'),
+          nse.fetchIndexIntraday(sym, '1Y')
+        ]);
+        if (intraday.length > 0 || daily.length > 0) {
+          const lastTs = intraday[intraday.length - 1]?.ts ?? daily[daily.length - 1]?.ts ?? Math.floor(Date.now() / 1000);
+          await publishEnvelope(redis, {
+            type: 'BACKFILL',
+            symbol: sym,
+            mode: 'LIVE',
+            sourceTimestamp: new Date(lastTs * 1000).toISOString(),
+            ingestedAt: new Date().toISOString(),
+            isStale: false,
+            payload: { intraday, daily }
+          });
+          metricsCount++;
+        }
+      } catch (err) {
+        app.log.warn({ sym, err: (err as Error).message }, 'NSE backfill skipped');
+      }
+    }
+  };
 
   // Live vs Replay Tick Loop
   let tickTimer: NodeJS.Timeout | null = null;
@@ -128,17 +169,18 @@ async function main(): Promise<void> {
       } else {
         const marketStatus = await nse.fetchMarketStatus().catch(() => ({
           isCashMarketOpen: false,
-          tradeDate: new Date().toISOString()
+          tradeDate: ''
         }));
         const mode = marketStatus.isCashMarketOpen ? 'LIVE' : 'CLOSED';
         const nowIso = new Date().toISOString();
+        const sourceIso = parseNseIstTimestampIso(marketStatus.tradeDate);
 
         const indices = await nse.fetchAllIndices();
         const idxEnvelope: TickEnvelope = {
           type: 'INDICES',
           symbol: 'ALL',
           mode,
-          sourceTimestamp: marketStatus.tradeDate || nowIso,
+          sourceTimestamp: sourceIso,
           ingestedAt: nowIso,
           isStale: false,
           payload: indices
@@ -217,6 +259,7 @@ async function main(): Promise<void> {
     }
   };
 
+  await backfillLatestNse();
   await runMacroLoop();
   const macroTimer = setInterval(runMacroLoop, MACRO_POLL_INTERVAL_MS);
   tickTimer = setTimeout(runTickLoop, 200);

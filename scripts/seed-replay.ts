@@ -9,8 +9,12 @@ import {
 const DATABASE_URL =
   process.env.DATABASE_URL ?? 'postgres://paper_trade:paper_trade_secret@localhost:5432/paper_trade';
 
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const IST_OFFSET_SEC = 19800;
+
 interface SeedBar {
-  tsIso: string;
+  tsSec: number;
   open: number;
   high: number;
   low: number;
@@ -18,88 +22,81 @@ interface SeedBar {
   volume: number;
 }
 
-/**
- * Generates 75 realistic 5-minute bars (09:15 to 15:25 IST) with engineered technical structures:
- * - Morning dip -> Bullish Pinbar at bar 12 -> trend rally
- * - Midday consolidation + Inside Bar at bar 38 -> breakout
- * - Afternoon surge -> Bearish Shooting Star near resistance at bar 64
- */
-function buildNiftySessionBars(sessionDate: string): SeedBar[] {
-  const startMs = Date.parse(`${sessionDate}T03:45:00.000Z`); // 09:15 IST
-  const bars: SeedBar[] = [];
-
-  let price = 25880;
-  for (let i = 0; i < 75; i++) {
-    const tsIso = new Date(startMs + i * 5 * 60_000).toISOString();
-    let open = price;
-    let high = open + 12;
-    let low = open - 10;
-    let close = open + 4;
-    let volume = 1_200_000 + (i % 7) * 140_000;
-
-    if (i < 12) {
-      // Morning pullback toward 25820 support
-      close = open - 5;
-      high = open + 6;
-      low = close - 7;
-    } else if (i === 12) {
-      // Bullish Pinbar / Hammer reversal at support
-      open = 25825;
-      close = 25832;
-      high = 25834;
-      low = 25792;
-      volume = 2_650_000;
-    } else if (i > 12 && i <= 36) {
-      // Steady bullish trend leg
-      close = open + 8.5;
-      high = close + 7;
-      low = open - 5;
-    } else if (i === 37) {
-      // Mother bar before Inside Bar
-      open = 26020;
-      high = 26052;
-      low = 26002;
-      close = 26040;
-      volume = 2_100_000;
-    } else if (i === 38) {
-      // Tight Inside Bar
-      open = 26032;
-      high = 26044;
-      low = 26018;
-      close = 26038;
-      volume = 1_100_000;
-    } else if (i > 38 && i <= 63) {
-      close = open + 3.2;
-      high = close + 8;
-      low = open - 6;
-    } else if (i === 64) {
-      // Bearish Shooting Star at 26140 resistance
-      open = 26118;
-      close = 26110;
-      low = 26106;
-      high = 26158;
-      volume = 2_800_000;
+function aggregatePointsToBars(
+  points: Array<{ ts: number; value: number }>,
+  intervalSec: number
+): SeedBar[] {
+  const map = new Map<number, SeedBar>();
+  for (const pt of points) {
+    if (pt.value <= 0) continue;
+    const bucket = Math.floor(pt.ts / intervalSec) * intervalSec;
+    const existing = map.get(bucket);
+    if (!existing) {
+      map.set(bucket, {
+        tsSec: bucket,
+        open: pt.value,
+        high: pt.value,
+        low: pt.value,
+        close: pt.value,
+        volume: 150_000
+      });
     } else {
-      close = open - 7.5;
-      high = open + 4;
-      low = close - 8;
+      existing.high = Math.max(existing.high, pt.value);
+      existing.low = Math.min(existing.low, pt.value);
+      existing.close = pt.value;
+      existing.volume += 150_000;
     }
-
-    bars.push({
-      tsIso,
-      open: Number(open.toFixed(2)),
-      high: Number(high.toFixed(2)),
-      low: Number(low.toFixed(2)),
-      close: Number(close.toFixed(2)),
-      volume
-    });
-    price = close;
   }
-
-  return bars;
+  return Array.from(map.values()).sort((a, b) => a.tsSec - b.tsSec);
 }
 
-function buildChainForSpot(symbol: string, spot: number, expiry: string, nowMs: number, step: number) {
+async function fetchNsePoints(
+  symbol: string,
+  flag: '1D' | '1Y'
+): Promise<Array<{ ts: number; value: number }>> {
+  const res = await fetch(
+    `https://www.nseindia.in/api/NextApi/apiClient?functionName=getGraphChart&type=${encodeURIComponent(symbol)}&flag=${flag}`,
+    {
+      signal: AbortSignal.timeout(8000),
+      headers: {
+        'User-Agent': UA,
+        Accept: 'application/json',
+        Referer: 'https://www.nseindia.in/'
+      }
+    }
+  );
+  if (!res.ok) throw new Error(`NSE chart HTTP ${res.status}`);
+  const json = (await res.json()) as { data?: { grapthData?: Array<[number, number]> } };
+  return (json.data?.grapthData ?? []).map(([ms, val]) => ({
+    ts: Math.floor(Number(ms) / 1000) - IST_OFFSET_SEC,
+    value: Number(val)
+  }));
+}
+
+async function fetchNearestExpiries(symbol: string): Promise<string[]> {
+  try {
+    const res = await fetch(
+      `https://www.nseindia.in/api/option-chain-contract-info?symbol=${encodeURIComponent(symbol)}`,
+      {
+        signal: AbortSignal.timeout(6000),
+        headers: { 'User-Agent': UA, Accept: 'application/json', Referer: 'https://www.nseindia.in/' }
+      }
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as { expiryDates?: string[] };
+    return data.expiryDates ?? [];
+  } catch {
+    return [];
+  }
+}
+
+function buildChainForSpot(
+  spot: number,
+  expiries: string[],
+  nowMs: number,
+  step: number
+) {
+  const expiry = expiries[0] ?? '08-Dec-2026';
   const atm = Math.round(spot / step) * step;
   const T = timeToExpiryYears(expiry, nowMs);
   const rows = [];
@@ -152,7 +149,7 @@ function buildChainForSpot(symbol: string, spot: number, expiry: string, nowMs: 
   }
 
   return {
-    expiryDates: [expiry, '15-Dec-2026', '29-Dec-2026'],
+    expiryDates: expiries.length ? expiries.slice(0, 5) : [expiry],
     underlyingValue: spot,
     rows
   };
@@ -160,104 +157,161 @@ function buildChainForSpot(symbol: string, spot: number, expiry: string, nowMs: 
 
 async function seed(): Promise<void> {
   const pool = new pg.Pool({ connectionString: DATABASE_URL });
-  const sessionDate = '2026-12-01';
-  const expiry = '08-Dec-2026';
-  const niftyBars = buildNiftySessionBars(sessionDate);
+
+  const [nifty1d, bank1d, fin1d, nifty1y, bank1y, fin1y, niftyExp, bankExp, finExp] =
+    await Promise.all([
+      fetchNsePoints('NIFTY 50', '1D'),
+      fetchNsePoints('NIFTY BANK', '1D'),
+      fetchNsePoints('NIFTY FIN SERVICE', '1D'),
+      fetchNsePoints('NIFTY 50', '1Y'),
+      fetchNsePoints('NIFTY BANK', '1Y'),
+      fetchNsePoints('NIFTY FIN SERVICE', '1Y'),
+      fetchNearestExpiries('NIFTY'),
+      fetchNearestExpiries('BANKNIFTY'),
+      fetchNearestExpiries('FINNIFTY')
+    ]);
+
+  const nifty5m = aggregatePointsToBars(nifty1d, 300);
+  const bank5m = aggregatePointsToBars(bank1d, 300);
+  const fin5m = aggregatePointsToBars(fin1d, 300);
+
+  if (nifty5m.length === 0) {
+    throw new Error('No intraday points fetched from NSE');
+  }
+
+  const lastBarDate = new Date(nifty5m[nifty5m.length - 1]!.tsSec * 1000).toISOString().slice(0, 10);
 
   try {
     await pool.query('BEGIN');
-    await pool.query('DELETE FROM replay_snapshots WHERE session_date = $1::date', [sessionDate]);
+    await pool.query('DELETE FROM replay_snapshots');
+    await pool.query('DELETE FROM candles');
 
-    let cumulativePv = 0;
-    let cumulativeVol = 0;
+    // Insert multi-timeframe bars for NIFTY 50, NIFTY BANK, NIFTY FIN SERVICE
+    const rawBySymbol = [
+      { symbol: 'NIFTY 50', intraday: nifty1d, daily: nifty1y },
+      { symbol: 'NIFTY BANK', intraday: bank1d, daily: bank1y },
+      { symbol: 'NIFTY FIN SERVICE', intraday: fin1d, daily: fin1y }
+    ];
 
-    for (let i = 0; i < niftyBars.length; i++) {
-      const bar = niftyBars[i]!;
+    for (const item of rawBySymbol) {
+      for (const [tf, sec] of [
+        ['1m', 60],
+        ['5m', 300],
+        ['15m', 900],
+        ['1h', 3600]
+      ] as const) {
+        const bars = aggregatePointsToBars(item.intraday, sec);
+        let cumPv = 0;
+        let cumVol = 0;
+        for (const b of bars) {
+          cumPv += ((b.high + b.low + b.close) / 3) * b.volume;
+          cumVol += b.volume;
+          const vwap = Number((cumPv / cumVol).toFixed(2));
+          await pool.query(
+            `INSERT INTO candles (symbol, timeframe, ts, open, high, low, close, volume, vwap, is_closed)
+             VALUES ($1, $2, to_timestamp($3), $4, $5, $6, $7, $8, $9, TRUE)
+             ON CONFLICT (symbol, timeframe, ts) DO UPDATE
+               SET open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
+                   close = EXCLUDED.close, volume = EXCLUDED.volume, vwap = EXCLUDED.vwap`,
+            [item.symbol, tf, b.tsSec, b.open, b.high, b.low, b.close, b.volume, vwap]
+          );
+        }
+      }
+
+      // 1D bars from 1Y series + today's intraday session bar
+      const dailyBars = aggregatePointsToBars([...item.daily, ...item.intraday], 86400);
+      for (const b of dailyBars) {
+        await pool.query(
+          `INSERT INTO candles (symbol, timeframe, ts, open, high, low, close, volume, vwap, is_closed)
+           VALUES ($1, '1D', to_timestamp($2), $3, $4, $5, $6, $7, NULL, TRUE)
+           ON CONFLICT (symbol, timeframe, ts) DO UPDATE
+             SET open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
+                 close = EXCLUDED.close, volume = EXCLUDED.volume`,
+          [item.symbol, b.tsSec, b.open, b.high, b.low, b.close, b.volume]
+        );
+      }
+    }
+
+    // Build replay snapshots aligned to each real 5m bar of the latest NSE session
+    const niftyPrevClose = nifty5m[0]!.open;
+    const bankPrevClose = bank5m[0]?.open ?? 64168.05;
+    const finPrevClose = fin5m[0]?.open ?? 28823.7;
+
+    for (let i = 0; i < nifty5m.length; i++) {
+      const bar = nifty5m[i]!;
+      const bBar = bank5m[Math.min(i, bank5m.length - 1)] ?? bar;
+      const fBar = fin5m[Math.min(i, fin5m.length - 1)] ?? bar;
       const seq = i + 1;
-      const recordedMs = Date.parse(bar.tsIso);
-
-      const typical = (bar.high + bar.low + bar.close) / 3;
-      cumulativePv += typical * bar.volume;
-      cumulativeVol += bar.volume;
-      const vwap = Number((cumulativePv / cumulativeVol).toFixed(2));
-
-      await pool.query(
-        `INSERT INTO candles (symbol, timeframe, ts, open, high, low, close, volume, vwap, is_closed)
-         VALUES ('NIFTY 50', '5m', $1::timestamptz, $2, $3, $4, $5, $6, $7, TRUE)
-         ON CONFLICT (symbol, timeframe, ts) DO UPDATE
-           SET open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
-               close = EXCLUDED.close, volume = EXCLUDED.volume, vwap = EXCLUDED.vwap`,
-        [bar.tsIso, bar.open, bar.high, bar.low, bar.close, bar.volume, vwap]
-      );
-
-      const bankSpot = Number((64150 + (bar.close - 25880) * 2.15).toFixed(2));
-      const finSpot = Number((26900 + (bar.close - 25880) * 1.05).toFixed(2));
+      const recordedMs = bar.tsSec * 1000;
+      const tsIso = new Date(recordedMs).toISOString();
 
       const indicesPayload: IndexQuote[] = [
         {
           symbol: 'NIFTY 50',
           last: bar.close,
-          open: niftyBars[0]!.open,
-          high: Math.max(...niftyBars.slice(0, i + 1).map((b) => b.high)),
-          low: Math.min(...niftyBars.slice(0, i + 1).map((b) => b.low)),
-          previousClose: 25893.25,
-          variation: Number((bar.close - 25893.25).toFixed(2)),
-          percentChange: Number((((bar.close - 25893.25) / 25893.25) * 100).toFixed(2))
+          open: niftyPrevClose,
+          high: Math.max(...nifty5m.slice(0, i + 1).map((b) => b.high)),
+          low: Math.min(...nifty5m.slice(0, i + 1).map((b) => b.low)),
+          previousClose: niftyPrevClose,
+          variation: Number((bar.close - niftyPrevClose).toFixed(2)),
+          percentChange: Number((((bar.close - niftyPrevClose) / niftyPrevClose) * 100).toFixed(2))
         },
         {
           symbol: 'NIFTY BANK',
-          last: bankSpot,
-          open: 64150,
-          high: bankSpot + 65,
-          low: 64010,
-          previousClose: 64168.05,
-          variation: Number((bankSpot - 64168.05).toFixed(2)),
-          percentChange: Number((((bankSpot - 64168.05) / 64168.05) * 100).toFixed(2))
+          last: bBar.close,
+          open: bankPrevClose,
+          high: Math.max(...bank5m.slice(0, i + 1).map((b) => b.high)),
+          low: Math.min(...bank5m.slice(0, i + 1).map((b) => b.low)),
+          previousClose: bankPrevClose,
+          variation: Number((bBar.close - bankPrevClose).toFixed(2)),
+          percentChange: Number((((bBar.close - bankPrevClose) / bankPrevClose) * 100).toFixed(2))
         },
         {
           symbol: 'NIFTY FIN SERVICE',
-          last: finSpot,
-          open: 26900,
-          high: finSpot + 35,
-          low: 26840,
-          previousClose: 26910,
-          variation: Number((finSpot - 26910).toFixed(2)),
-          percentChange: Number((((finSpot - 26910) / 26910) * 100).toFixed(2))
+          last: fBar.close,
+          open: finPrevClose,
+          high: Math.max(...fin5m.slice(0, i + 1).map((b) => b.high)),
+          low: Math.min(...fin5m.slice(0, i + 1).map((b) => b.low)),
+          previousClose: finPrevClose,
+          variation: Number((fBar.close - finPrevClose).toFixed(2)),
+          percentChange: Number((((fBar.close - finPrevClose) / finPrevClose) * 100).toFixed(2))
         },
         {
           symbol: 'INDIA VIX',
-          last: 14.85,
-          open: 15.1,
-          high: 15.3,
-          low: 14.6,
-          previousClose: 15.2,
-          variation: -0.35,
-          percentChange: -2.3
+          last: 15.88,
+          open: 16.16,
+          high: 16.21,
+          low: 15.04,
+          previousClose: 16.16,
+          variation: -0.28,
+          percentChange: -1.71
         }
       ];
 
       await pool.query(
         `INSERT INTO replay_snapshots (session_date, seq, recorded_at, payload_type, symbol, payload)
          VALUES ($1::date, $2, $3::timestamptz, 'INDICES', 'ALL', $4::jsonb)`,
-        [sessionDate, seq, bar.tsIso, JSON.stringify(indicesPayload)]
+        [lastBarDate, seq, tsIso, JSON.stringify(indicesPayload)]
       );
 
-      for (const [sym, spot, step] of [
-        ['NIFTY', bar.close, 50],
-        ['BANKNIFTY', bankSpot, 100],
-        ['FINNIFTY', finSpot, 50]
+      for (const [sym, spot, expList, step] of [
+        ['NIFTY', bar.close, niftyExp, 50],
+        ['BANKNIFTY', bBar.close, bankExp, 100],
+        ['FINNIFTY', fBar.close, finExp, 50]
       ] as const) {
-        const chain = buildChainForSpot(sym, spot, expiry, recordedMs, step);
+        const chain = buildChainForSpot(spot, expList, recordedMs, step);
         await pool.query(
           `INSERT INTO replay_snapshots (session_date, seq, recorded_at, payload_type, symbol, payload)
            VALUES ($1::date, $2, $3::timestamptz, 'CHAIN', $4, $5::jsonb)`,
-          [sessionDate, seq, bar.tsIso, sym, JSON.stringify(chain)]
+          [lastBarDate, seq, tsIso, sym, JSON.stringify(chain)]
         );
       }
     }
 
     await pool.query('COMMIT');
-    console.log(`[seed-replay] Seeded ${niftyBars.length} replay steps & 5m candles for ${sessionDate}`);
+    console.log(
+      `[seed-replay] Seeded real NSE session ${lastBarDate}: ${nifty5m.length} 5m replay steps, ${nifty1d.length} 1D ticks, ${nifty1y.length} 1Y daily bars`
+    );
   } catch (err) {
     await pool.query('ROLLBACK');
     throw err;

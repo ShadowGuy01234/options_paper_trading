@@ -101,7 +101,7 @@ export interface OptionChainAnalytics {
 }
 
 export interface TickEnvelope {
-  type: 'INDICES' | 'CHAIN' | 'QUOTE' | 'MACRO';
+  type: 'INDICES' | 'CHAIN' | 'QUOTE' | 'MACRO' | 'BACKFILL';
   symbol: string;
   mode: MarketMode;
   sourceTimestamp: string;

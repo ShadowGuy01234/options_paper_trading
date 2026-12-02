@@ -9,7 +9,7 @@
   ],
   "scripts": {
     "build": "npm run build --workspaces --if-present",
-    "typecheck": "npm run typecheck --workspaces --if-present",
+    "typecheck": "npm run build --workspace=@paper-trade/shared && npm run typecheck --workspaces --if-present",
     "test": "vitest run",
     "migrate": "tsx db/migrate.ts",
     "seed:replay": "tsx scripts/seed-replay.ts",

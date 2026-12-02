@@ -129,12 +129,16 @@ async function main(): Promise<void> {
     replayAggregator.seedSeries(symbol, tf, bars);
     const series = replayAggregator.getSeries(symbol, tf);
     const indicators = computeIndicators(series);
-    await redis.set(
-      REDIS_KEYS.cacheCandles(symbol, tf),
-      JSON.stringify({ symbol, timeframe: tf, candles: series, indicators, mode: 'REPLAY', isStale: false }),
-      'EX',
-      300
-    );
+    const payload = JSON.stringify({
+      symbol,
+      timeframe: tf,
+      candles: series,
+      indicators,
+      mode: 'REPLAY',
+      isStale: false
+    });
+    await redis.set(REDIS_KEYS.cacheCandles(symbol, tf, 'REPLAY'), payload, 'EX', 300);
+    await redis.set(REDIS_KEYS.cacheCandles(symbol, tf), payload, 'EX', 300);
   }
 
   // Ensure Redis consumer group exists
@@ -160,8 +164,48 @@ async function main(): Promise<void> {
 
   const handleEnvelope = async (envelope: TickEnvelope): Promise<void> => {
     processedTicks++;
+
+    if (envelope.type === 'BACKFILL') {
+      const sym = envelope.symbol.toUpperCase();
+      const body = envelope.payload as {
+        intraday?: Array<{ ts: number; value: number }>;
+        daily?: Array<{ ts: number; value: number }>;
+      };
+      for (const tf of SUPPORTED_TIMEFRAMES) {
+        liveAggregator.resetSeriesForReplay(sym, tf);
+      }
+      for (const pt of body.daily ?? []) {
+        if (pt.value > 0) {
+          liveAggregator.ingestTick(sym, pt.value, pt.ts, 1_000_000);
+        }
+      }
+      for (const pt of body.intraday ?? []) {
+        if (pt.value > 0) {
+          liveAggregator.ingestTick(sym, pt.value, pt.ts, 120_000);
+        }
+      }
+      for (const tf of SUPPORTED_TIMEFRAMES) {
+        const series = liveAggregator.getSeries(sym, tf);
+        const indicators = computeIndicators(series);
+        const payload = JSON.stringify({
+          symbol: sym,
+          timeframe: tf,
+          candles: series,
+          indicators,
+          mode: 'LIVE',
+          isStale: false
+        });
+        await redis.set(REDIS_KEYS.cacheCandles(sym, tf, 'LIVE'), payload, 'EX', 600);
+        if (activeMode !== 'REPLAY') {
+          await redis.set(REDIS_KEYS.cacheCandles(sym, tf), payload, 'EX', 600);
+        }
+      }
+      return;
+    }
+
     activeMode = envelope.mode;
     const agg = getAggregator(envelope.mode);
+    const cacheMode: 'LIVE' | 'REPLAY' = envelope.mode === 'REPLAY' ? 'REPLAY' : 'LIVE';
 
     if (envelope.type === 'INDICES') {
       const indices = envelope.payload as IndexQuote[];
@@ -186,19 +230,16 @@ async function main(): Promise<void> {
           const lastInd = indicators[indicators.length - 1];
           if (lastInd?.vwap) updated.vwap = lastInd.vwap;
 
-          await redis.set(
-            REDIS_KEYS.cacheCandles(idx.symbol, tf),
-            JSON.stringify({
-              symbol: idx.symbol,
-              timeframe: tf,
-              candles: series,
-              indicators,
-              mode: envelope.mode,
-              isStale: envelope.isStale
-            }),
-            'EX',
-            300
-          );
+          const cachedPayload = JSON.stringify({
+            symbol: idx.symbol,
+            timeframe: tf,
+            candles: series,
+            indicators,
+            mode: envelope.mode,
+            isStale: envelope.isStale
+          });
+          await redis.set(REDIS_KEYS.cacheCandles(idx.symbol, tf, cacheMode), cachedPayload, 'EX', 300);
+          await redis.set(REDIS_KEYS.cacheCandles(idx.symbol, tf), cachedPayload, 'EX', 300);
 
           await redis.publish(
             REDIS_KEYS.PUBSUB_CANDLES,
@@ -318,7 +359,7 @@ async function main(): Promise<void> {
     patternConfigsCount: patternConfigs.length
   }));
 
-  app.get<{ Querystring: { symbol?: string; tf?: Timeframe; limit?: string } }>(
+  app.get<{ Querystring: { symbol?: string; tf?: Timeframe; limit?: string; mode?: string } }>(
     '/candles',
     async (req) => {
       const symbol = (req.query.symbol ?? 'NIFTY 50').toUpperCase();
@@ -326,9 +367,10 @@ async function main(): Promise<void> {
         ? (req.query.tf as Timeframe)
         : '5m';
       const limit = Math.min(600, Math.max(10, Number(req.query.limit ?? 200)));
+      const reqMode = req.query.mode === 'LIVE' ? 'LIVE' : req.query.mode === 'REPLAY' ? 'REPLAY' : activeMode;
 
-      let series = getAggregator(activeMode).getSeries(symbol, tf);
-      if (series.length === 0) {
+      let series = getAggregator(reqMode).getSeries(symbol, tf);
+      if (series.length === 0 && reqMode === 'REPLAY') {
         const dbRes = await pool.query<{
           symbol: string;
           timeframe: Timeframe;
@@ -367,7 +409,7 @@ async function main(): Promise<void> {
         timeframe: tf,
         candles: sliced,
         indicators: computeIndicators(sliced),
-        mode: 'REPLAY',
+        mode: reqMode,
         isStale: false
       };
     }

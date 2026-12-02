@@ -189,14 +189,15 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
   });
 
   // Analytics & Patterns (Redis hot path + proxy fallback)
-  app.get<{ Querystring: { symbol?: string; tf?: Timeframe; limit?: string } }>(
+  app.get<{ Querystring: { symbol?: string; tf?: Timeframe; limit?: string; mode?: string } }>(
     '/api/analytics/candles',
     async (req, reply) => {
       const symbol = (req.query.symbol ?? 'NIFTY 50').toUpperCase();
       const tf = (req.query.tf ?? '5m') as Timeframe;
       const limit = Math.min(600, Math.max(10, Number(req.query.limit ?? 200)));
+      const mode = req.query.mode === 'LIVE' ? 'LIVE' : req.query.mode === 'REPLAY' ? 'REPLAY' : undefined;
 
-      const cached = await deps.redis.get(REDIS_KEYS.cacheCandles(symbol, tf));
+      const cached = await deps.redis.get(REDIS_KEYS.cacheCandles(symbol, tf, mode));
       if (cached) {
         metrics.cacheHits++;
         reply.header('x-cache', 'HIT');
@@ -210,7 +211,7 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
       metrics.cacheMisses++;
       const res = await forwardJson(
         deps.config.analyticsUrl,
-        `/candles?symbol=${encodeURIComponent(symbol)}&tf=${encodeURIComponent(tf)}&limit=${limit}`,
+        `/candles?symbol=${encodeURIComponent(symbol)}&tf=${encodeURIComponent(tf)}&limit=${limit}${mode ? `&mode=${mode}` : ''}`,
         { timeoutMs: 2000, requestId: String(req.headers['x-request-id']) }
       );
       return reply.status(res.status).send(res.data);

@@ -83,16 +83,18 @@ export default function App() {
   }, []);
 
   const bootstrap = useCallback(async () => {
-    const [rStatus, idxRes, macroRes, cRes, chRes, pats, hits, alts] = await Promise.all([
+    const [rStatus, idxRes, macroRes, chRes, pats, hits, alts] = await Promise.all([
       api.getReplayStatus().catch(() => null),
       api.getIndices().catch(() => ({ payload: [] })),
       api.getMacro().catch(() => ({ payload: undefined })),
-      api.getCandles(activeSymbol, timeframe).catch(() => null),
       api.getOptionChain(chainSymbol).catch(() => null),
       api.getPatterns().catch(() => []),
       api.getPatternHits(activeSymbol, timeframe).catch(() => []),
       api.getAiAlerts().catch(() => [])
     ]);
+
+    const resolvedMode: TradingMode = rStatus?.mode ?? 'REPLAY';
+    const cRes = await api.getCandles(activeSymbol, timeframe, 250, resolvedMode).catch(() => null);
 
     if (rStatus) setReplayStatus(rStatus);
     if (idxRes?.payload) setIndices(idxRes.payload);
@@ -107,7 +109,7 @@ export default function App() {
       hits.map((h) => ({ ts: h.candle_ts, name: h.pattern_name, direction: h.direction }))
     );
     setAlerts(alts);
-    await loadTradingState(rStatus?.mode ?? 'REPLAY').catch(() => undefined);
+    await loadTradingState(resolvedMode).catch(() => undefined);
   }, [activeSymbol, chainSymbol, timeframe, loadTradingState]);
 
   useEffect(() => {
@@ -264,6 +266,11 @@ export default function App() {
       onReplayControl={async (body) => {
         const next = await api.controlReplay(body);
         setReplayStatus(next);
+        const cRes = await api.getCandles(activeSymbol, timeframe, 250, next.mode).catch(() => null);
+        if (cRes) {
+          setCandles(cRes.candles);
+          setIndicators(cRes.indicators);
+        }
         await loadTradingState(next.mode);
       }}
       wsConnected={wsConnected}

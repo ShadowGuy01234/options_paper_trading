@@ -17,8 +17,8 @@ export const REDIS_KEYS = {
   cacheQuote: (symbol: string): string => `cache:quote:${symbol.toUpperCase()}`,
   cacheChain: (symbol: string, expiry: string): string =>
     `cache:chain:${symbol.toUpperCase()}:${expiry}`,
-  cacheCandles: (symbol: string, tf: string): string =>
-    `cache:candles:${symbol.toUpperCase()}:${tf}`,
+  cacheCandles: (symbol: string, tf: string, mode?: 'LIVE' | 'REPLAY'): string =>
+    `cache:candles:${symbol.toUpperCase()}:${tf}${mode ? `:${mode}` : ''}`,
   cachePatterns: (symbol: string, tf: string): string =>
     `cache:patterns:${symbol.toUpperCase()}:${tf}`
 } as const;

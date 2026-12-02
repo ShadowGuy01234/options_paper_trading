@@ -73,9 +73,9 @@ export const api = {
       body: JSON.stringify(body)
     }),
 
-  getCandles: (symbol: string, tf: Timeframe, limit = 250) =>
+  getCandles: (symbol: string, tf: Timeframe, limit = 250, mode?: TradingMode) =>
     apiFetch<CandleSeriesResponse>(
-      `/api/analytics/candles?symbol=${encodeURIComponent(symbol)}&tf=${encodeURIComponent(tf)}&limit=${limit}`
+      `/api/analytics/candles?symbol=${encodeURIComponent(symbol)}&tf=${encodeURIComponent(tf)}&limit=${limit}${mode ? `&mode=${mode}` : ''}`
     ),
 
   getOptionChain: (symbol: string, expiry?: string) =>

@@ -253,12 +253,17 @@ export class NseAdapter {
     };
   }
 
-  async fetchIndexIntraday(indexName: string): Promise<Array<{ ts: number; value: number }>> {
+  async fetchIndexIntraday(
+    indexName: string,
+    flag: '1D' | '1W' | '1M' | '3M' | '1Y' = '1D'
+  ): Promise<Array<{ ts: number; value: number }>> {
     const raw = await this.getJson<{ data?: { grapthData?: Array<[number, number]> } }>(
-      `/api/NextApi/apiClient?functionName=getGraphChart&type=${encodeURIComponent(indexName.toUpperCase())}&flag=1D`
+      `/api/NextApi/apiClient?functionName=getGraphChart&type=${encodeURIComponent(indexName.toUpperCase())}&flag=${flag}`
     );
+    // NSE encodes IST wall-clock time as UTC; subtract 19800s (+05:30) for true UTC Unix seconds.
+    const istOffsetSec = 19800;
     return (raw.data?.grapthData ?? []).map(([tsMs, value]) => ({
-      ts: Math.floor(Number(tsMs) / 1000),
+      ts: Math.floor(Number(tsMs) / 1000) - istOffsetSec,
       value: Number(value)
     }));
   }
