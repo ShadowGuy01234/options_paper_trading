@@ -7,11 +7,11 @@ WORKDIR /app
 COPY package.json tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/
 COPY services/${SERVICE_NAME}/package.json services/${SERVICE_NAME}/
-RUN npm install --workspace=@paper-trade/shared --workspace=@paper-trade/${SERVICE_NAME}
+RUN npm install --include-workspace-root --workspace=@paper-trade/shared --workspace=@paper-trade/${SERVICE_NAME}
 
 COPY packages/shared packages/shared
 COPY services/${SERVICE_NAME} services/${SERVICE_NAME}
-RUN npm run build --workspace=@paper-trade/shared && npm run build --workspace=@paper-trade/${SERVICE_NAME}
+RUN npm run build --workspace=@paper-trade/shared && npm run build --workspace=@paper-trade/${SERVICE_NAME} && npm prune --omit=dev
 
 FROM node:22-alpine AS runner
 ARG SERVICE_NAME

@@ -4,7 +4,7 @@ WORKDIR /app
 COPY package.json tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/
 COPY apps/web/package.json apps/web/
-RUN npm install --workspace=@paper-trade/shared --workspace=@paper-trade/web
+RUN npm install --include-workspace-root --workspace=@paper-trade/shared --workspace=@paper-trade/web
 
 COPY packages/shared packages/shared
 COPY apps/web apps/web
