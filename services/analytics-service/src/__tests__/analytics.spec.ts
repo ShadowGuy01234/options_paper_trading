@@ -134,5 +134,39 @@ describe('@paper-trade/analytics-service', () => {
     expect(hits[0]?.patternName).toBe('My Favorite Pinbar');
     expect(hits[0]?.direction).toBe('BULLISH');
     expect(hits[0]?.confluenceTags).toContain('HIGH_VOLUME');
+
+    // Flat zero-range bar (O=H=L=C) must never trigger Doji spam
+    const flatSeries: Candle[] = [
+      ...candles,
+      {
+        symbol: 'NIFTY 50',
+        timeframe: '5m',
+        ts: lastTs + 600,
+        open: 25670,
+        high: 25670,
+        low: 25670,
+        close: 25670,
+        volume: 10_000,
+        isClosed: true
+      }
+    ];
+    const dojiCfg: PatternConfig[] = [
+      {
+        id: 'doji-1',
+        name: 'Doji Indecision',
+        basePattern: 'DOJI',
+        isPinned: false,
+        enabled: true,
+        timeframes: ['5m'],
+        rules: { maxBodyToRange: 0.12 }
+      }
+    ];
+    expect(
+      detectPatternsForCandle({
+        configs: dojiCfg,
+        candles: flatSeries,
+        indicators: computeIndicators(flatSeries)
+      })
+    ).toHaveLength(0);
   });
 });

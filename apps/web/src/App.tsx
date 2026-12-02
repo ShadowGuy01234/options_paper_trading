@@ -127,12 +127,31 @@ export default function App() {
           const ch = frame.data as OptionChainAnalytics;
           if (ch.symbol === chainSymbol) setChain(ch);
         } else if (frame.type === 'candles') {
-          const upd = frame.data as { symbol: string; timeframe: Timeframe };
-          if (upd.symbol === activeSymbol && upd.timeframe === timeframe) {
-            void api.getCandles(activeSymbol, timeframe).then((res) => {
-              setCandles(res.candles);
-              setIndicators(res.indicators);
+          const upd = frame.data as {
+            symbol: string;
+            timeframe: Timeframe;
+            candle: Candle;
+            indicator?: IndicatorSnapshot;
+          };
+          if (upd.symbol === activeSymbol && upd.timeframe === timeframe && upd.candle) {
+            setCandles((prev) => {
+              const last = prev[prev.length - 1];
+              if (!last || upd.candle.ts < last.ts) return prev;
+              if (upd.candle.ts === last.ts) {
+                return [...prev.slice(0, -1), upd.candle];
+              }
+              return [...prev.slice(-599), upd.candle];
             });
+            if (upd.indicator) {
+              setIndicators((prev) => {
+                const last = prev[prev.length - 1];
+                if (!last || upd.indicator!.ts < last.ts) return prev;
+                if (upd.indicator!.ts === last.ts) {
+                  return [...prev.slice(0, -1), upd.indicator!];
+                }
+                return [...prev.slice(-599), upd.indicator!];
+              });
+            }
           }
         } else if (frame.type === 'ai_alerts') {
           const al = frame.data as AiAlertItem;

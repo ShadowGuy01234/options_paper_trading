@@ -23,6 +23,10 @@ export class CandleAggregator {
     this.series.set(this.key(symbol, tf), sorted);
   }
 
+  resetSeriesForReplay(symbol: string, tf: Timeframe): void {
+    this.series.delete(this.key(symbol, tf));
+  }
+
   getSeries(symbol: string, tf: Timeframe): Candle[] {
     return this.series.get(this.key(symbol, tf)) ?? [];
   }

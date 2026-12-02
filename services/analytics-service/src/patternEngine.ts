@@ -30,6 +30,9 @@ function matchBasePattern(
   const prev = len >= 2 ? candles[len - 2] : undefined;
   const prev2 = len >= 3 ? candles[len - 3] : undefined;
   const m = barMetrics(cur);
+  if (cur.high - cur.low < 0.5) {
+    return { matched: false, direction: 'NEUTRAL', baseConfidence: 0 };
+  }
 
   switch (base) {
     case 'BULLISH_PINBAR_HAMMER': {

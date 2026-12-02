@@ -73,12 +73,17 @@ async function main(): Promise<void> {
   const streamRedis = new Redis(REDIS_URL);
   const pool = new pg.Pool({ connectionString: DATABASE_URL });
 
-  const aggregator = new CandleAggregator();
+  const replayAggregator = new CandleAggregator();
+  const liveAggregator = new CandleAggregator();
   const latestChains = new Map<string, OptionChainAnalytics>();
+  let activeMode: 'LIVE' | 'REPLAY' | 'CLOSED' = 'REPLAY';
   let patternConfigs = await loadPatternConfigs(pool).catch(() => [] as PatternConfig[]);
   let processedTicks = 0;
 
-  // Bootstrap candles from Postgres on startup
+  const getAggregator = (mode: 'LIVE' | 'REPLAY' | 'CLOSED'): CandleAggregator =>
+    mode === 'REPLAY' ? replayAggregator : liveAggregator;
+
+  // Bootstrap seeded Replay candles from Postgres on startup (excluding flat zero-range ticks)
   const seedCandlesRes = await pool
     .query<{
       symbol: string;
@@ -94,6 +99,7 @@ async function main(): Promise<void> {
     }>(
       `SELECT symbol, timeframe, ts, open, high, low, close, volume, vwap, is_closed
        FROM candles
+       WHERE high > low
        ORDER BY ts DESC
        LIMIT 1500`
     )
@@ -120,8 +126,8 @@ async function main(): Promise<void> {
 
   for (const [k, bars] of grouped.entries()) {
     const [symbol, tf] = k.split('::') as [string, Timeframe];
-    aggregator.seedSeries(symbol, tf, bars);
-    const series = aggregator.getSeries(symbol, tf);
+    replayAggregator.seedSeries(symbol, tf, bars);
+    const series = replayAggregator.getSeries(symbol, tf);
     const indicators = computeIndicators(series);
     await redis.set(
       REDIS_KEYS.cacheCandles(symbol, tf),
@@ -154,13 +160,16 @@ async function main(): Promise<void> {
 
   const handleEnvelope = async (envelope: TickEnvelope): Promise<void> => {
     processedTicks++;
+    activeMode = envelope.mode;
+    const agg = getAggregator(envelope.mode);
+
     if (envelope.type === 'INDICES') {
       const indices = envelope.payload as IndexQuote[];
       const tsSec = Math.floor((Date.parse(envelope.sourceTimestamp) || Date.now()) / 1000);
 
       for (const idx of indices) {
         if (!idx.symbol || idx.last <= 0) continue;
-        const aggMap = aggregator.ingestTick(idx.symbol, idx.last, tsSec, 10000);
+        const aggMap = agg.ingestTick(idx.symbol, idx.last, tsSec, 10000);
         const chainKey = idx.symbol.startsWith('NIFTY 50')
           ? 'NIFTY'
           : idx.symbol.startsWith('NIFTY BANK')
@@ -172,7 +181,7 @@ async function main(): Promise<void> {
 
         for (const tf of SUPPORTED_TIMEFRAMES) {
           const { updated, closedBar } = aggMap[tf];
-          const series = aggregator.getSeries(idx.symbol, tf);
+          const series = agg.getSeries(idx.symbol, tf);
           const indicators = computeIndicators(series);
           const lastInd = indicators[indicators.length - 1];
           if (lastInd?.vwap) updated.vwap = lastInd.vwap;
@@ -197,7 +206,9 @@ async function main(): Promise<void> {
           );
 
           if (closedBar) {
-            await persistCandle(closedBar);
+            if (envelope.mode === 'LIVE') {
+              await persistCandle(closedBar);
+            }
             const hits = detectPatternsForCandle({
               configs: patternConfigs,
               candles: series.slice(0, -1),
@@ -316,7 +327,7 @@ async function main(): Promise<void> {
         : '5m';
       const limit = Math.min(600, Math.max(10, Number(req.query.limit ?? 200)));
 
-      let series = aggregator.getSeries(symbol, tf);
+      let series = getAggregator(activeMode).getSeries(symbol, tf);
       if (series.length === 0) {
         const dbRes = await pool.query<{
           symbol: string;
@@ -331,7 +342,7 @@ async function main(): Promise<void> {
           is_closed: boolean;
         }>(
           `SELECT symbol, timeframe, ts, open, high, low, close, volume, vwap, is_closed
-           FROM candles WHERE symbol = $1 AND timeframe = $2
+           FROM candles WHERE symbol = $1 AND timeframe = $2 AND high > low
            ORDER BY ts DESC LIMIT $3`,
           [symbol, tf, limit]
         );
@@ -382,7 +393,7 @@ async function main(): Promise<void> {
     }
     const body = parsed.data;
     if (!body.atr5m) {
-      const nifty5m = aggregator.getSeries('NIFTY 50', '5m');
+      const nifty5m = getAggregator(activeMode).getSeries('NIFTY 50', '5m');
       const inds = computeIndicators(nifty5m);
       const latestAtr = inds[inds.length - 1]?.atr14;
       if (latestAtr) body.atr5m = latestAtr;
