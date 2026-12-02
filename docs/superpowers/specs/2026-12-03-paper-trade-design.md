@@ -190,21 +190,50 @@ Every AI request assembles a compact, strictly structured context object (`Conte
 
 ---
 
-## 5. Frontend Trading Terminal (`apps/web`)
+## 5. Frontend Design System & Trading Terminal (`apps/web`)
 
-Built with **React 18 + Vite + TypeScript + Tailwind CSS + TradingView `lightweight-charts`**:
-- **Top Macro & Status Ribbon:** Live `NIFTY 50`, `NIFTY BANK`, `FINNIFTY`, `INDIA VIX`, **Gift Nifty**, `S&P 500`, `NASDAQ`, `Brent Crude`, `Gold`, `USD/INR`; **LIVE / REPLAY (`1x/5x/10x`)** toggle; WebSocket status & RTT latency indicator (`ms`); Virtual Capital + Day MTM P&L (`LIVE` vs `REPLAY` wallet switcher).
-- **Center Chart & Range Selector:**
-  - `lightweight-charts` OHLCV candlesticks (`1m/5m/15m/1h/1D`) + Volume histogram + toggleable `EMA 9/21/50`, `VWAP`, `Bollinger Bands`, `RSI/MACD` strip.
-  - Live **Pattern Markers** directly on candles where pinned/custom patterns triggered.
-  - **Range Selection Mode:** Click Start → End candle (or Shift+Drag) to highlight a bar range and open an inline **"Ask AI about this range"** prompt.
-  - **Custom Pattern Studio Modal:** Star built-in patterns or define custom candle geometry + confluence rules.
-- **Option Chain Matrix & Pricing Drawer:**
-  - Call/Strike/Put split table (`OI`, `Chg OI`, `IV`, `Delta`, `Theta/hr`, `LTP` | `Strike` | `LTP`, `Theta/hr`, `Delta`, `IV`, `Chg OI`, `OI`), ATM + Max Pain + OI wall highlights, PCR bar, 1-click **Buy/Sell CE & PE** autofill.
-  - **Payoff & What-If Drawer:** Interactive sliders for **Target Index Move (`± pts`)**, **Time Elapsed (`+ hrs`)**, and **IV Change (`± %`)** showing live BSM repricing, expiry vs intraday breakeven, and required index jump.
-- **Order Ticket, Positions & AI Journal Dock:**
-  - `Market` / `Limit` / `SL` / `Bracket (SL + Target)` ticket, lot stepper, live margin + fee breakdown, **AI Risk Check** pill, Open Orders, Positions (live MTM + portfolio `Delta`/`Theta`/`Vega` + 1-click Square Off), and Executions / AI Journal tabs.
-- **AI Co-Pilot Sidebar:** Tabs for **Live Briefing**, **5m Pattern Alerts**, **Strategy & Breakeven Chat**, and **Trade Reviews**.
+Built with **React 18 + Vite + TypeScript + Tailwind CSS + TradingView `lightweight-charts`** (with `framer-motion` restricted strictly to smooth `150ms` drawer/modal transitions, honoring `prefers-reduced-motion`).
+
+### 5.1 Design Philosophy (Zero "AI Slop", Maximum Utility)
+- **Aesthetic Direction — Precision Institutional Dark Desk:** Calm, low-glare matte dark workspace focused on legibility, clear visual hierarchy, and fast execution. Explicitly **avoids** generic AI dashboard clichés: no neon/purple glows, no decorative gradient borders, no heavy backdrop-blur glassmorphism cards, no redundant vanity KPI rows, and no flashing/bouncing widgets.
+- **Color Token System (Matte Slate-Obsidian Palette):**
+  - `--bg-canvas`: `#0B0D10` (main viewport void)
+  - `--bg-surface`: `#12151B` (panels, separated by `16px` gutters or crisp `1px solid #1E242E` hairlines — max 2 elevation layers, zero drop-shadow glow)
+  - `--bg-elevated`: `#191E26` (active inputs, row hover, selected timeframe)
+  - `--text-primary` / `--text-secondary` / `--text-muted`: `#EAECEF` / `#949BA6` / `#5F6773`
+  - `--accent-primary`: `#3B82F6` (restrained cobalt-steel solely for active focus states, timeframe selection, and neutral primary triggers)
+  - **Semantic Market Colors (Reserved Strictly for Market State & Order Sides):** Bull/Buy/Profit `#16A34A` (`#22C55E` text), Bear/Sell/Loss `#DC2626` (`#EF4444` text), Theta/Warning `#D97706` (`#F59E0B` text).
+- **Typography:**
+  - **UI & Headings:** `IBM Plex Sans` (clean, neutral institutional legibility; sentence case, plain active-voice labels).
+  - **Numeric / Data:** `JetBrains Mono` with `font-variant-numeric: tabular-nums` enforced on **all** prices, strikes, OI, Greeks, P&L, timestamps, and RTT latency (`ms`) so live updates never cause layout jitter.
+- **Negative Space & Anti-Clutter Discipline:**
+  - `16px` (`gap-4`) structural spacing between workspace panes and `16px–20px` internal panel padding so numbers and controls breathe.
+  - Progressive disclosure: keeps secondary data (full 13-ticker Global Macro table, custom pattern builder, What-If sliders, AI Co-Pilot) inside clean slide-over drawers/modals rather than permanently crowding the main grid.
+  - Option Chain defaults to **±10 strikes around ATM** (with an `All Strikes` toggle) and `12px` vertical row rhythm instead of cramped multi-line cells.
+  - Live tick updates use a quiet `250ms` background tint pulse on the changed LTP cell only.
+
+### 5.2 Signature Experience & Component Architecture
+```text
+apps/web/src/
+├── styles/tokens.css            # CSS custom properties matching Tailwind theme
+├── components/
+│   ├── ui/                      # Button, Drawer, Modal, Tabs, NumericCell, Badge (44px touch floor)
+│   ├── layout/WorkspaceShell.tsx
+│   ├── macro/MacroDrawer.tsx    # Full Gift Nifty, US/Asia/EU indices, Brent/Gold/USDINR popover
+│   ├── chart/CandleWorkspace.tsx # 5m TradingView chart, pattern markers, Range Select & Breakeven Line
+│   ├── options/OptionChain.tsx  # ±10 ATM split matrix with direct B/S hover triggers
+│   ├── trading/OrderTicket.tsx  # Lot stepper, Margin/Fee preview, BSM Breakeven & Jump readout
+│   ├── trading/PortfolioDock.tsx # Tabbed Positions / Open Orders / Executions / AI Journal
+│   └── ai/CopilotDrawer.tsx     # Collapsible 400px right rail (Briefing, 5m Alerts, Range Q&A, Risk)
+```
+- **Signature Feature — Interactive Chart-Range AI Lens & Live Breakeven Ruler:**
+  1. Selecting any bar range directly on the `5m` chart (`Click Start → End` or `Shift+Drag`) highlights the window and opens an inline prompt to ask `ai-copilot` about those exact candles.
+  2. Previewing or holding an option position projects its **Expiry Breakeven** and **Time-Adjusted Breakeven** price lines directly onto the underlying spot chart (`lightweight-charts` price lines), giving instant visual distance against candles, VWAP, and OI walls.
+- **Layout Zones:**
+  - **Top Workspace Bar (`48px`):** Active index (`NIFTY 50` / `BANKNIFTY` / `FINNIFTY`), Spot + `%`, `Gift Nifty`, `INDIA VIX`, `LIVE / REPLAY (1x/5x/10x)` switch, WS latency (`ms`), Available Margin + Day P&L, and `Macro` / `AI Co-Pilot` drawer triggers.
+  - **Left Column (`65%`):** Candlestick Chart (`~62%` height) + Tabbed Portfolio/Ledger Dock (`~38%` height: `Positions` | `Open Orders` | `Executions` | `AI Journal`).
+  - **Right Column (`35%`):** Option Chain Matrix (`±10 ATM`, top `~58%`) paired with Compact Order Ticket + BSM Breakeven/Jump Strip + `What-If` modal trigger (bottom `~42%`).
+  - **Collapsible AI Co-Pilot Drawer (`400px` slide-over, `Ctrl+K`):** Houses **Live Briefing**, **5m Favorite Pattern Alerts** (with subtle unread badge), **Selected Range Q&A**, and **Pre-Trade Risk / Strategy Chat** without permanently stealing chart width.
 
 ---
 
