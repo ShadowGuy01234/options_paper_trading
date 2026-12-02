@@ -1,0 +1,87 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas: #0B0D10;
+  --bg-surface: #12151B;
+  --bg-elevated: #191E26;
+  --border-hairline: #1E242E;
+  --text-primary: #EAECEF;
+  --text-secondary: #949BA6;
+  --text-muted: #5F6773;
+  --accent-primary: #3B82F6;
+  --color-bull: #16A34A;
+  --color-bear: #DC2626;
+  --color-theta: #D97706;
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: 'IBM Plex Sans', system-ui, sans-serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+*:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg-canvas);
+}
+
+::-webkit-scrollbar-thumb {
+  background: #252C38;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #333D4D;
+}
+
+@keyframes tickPulseUp {
+  0% {
+    background-color: rgba(22, 163, 74, 0.22);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+@keyframes tickPulseDown {
+  0% {
+    background-color: rgba(220, 38, 38, 0.22);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.pulse-up {
+  animation: tickPulseUp 250ms ease-out;
+}
+
+.pulse-down {
+  animation: tickPulseDown 250ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse-up,
+  .pulse-down {
+    animation: none;
+  }
+}
