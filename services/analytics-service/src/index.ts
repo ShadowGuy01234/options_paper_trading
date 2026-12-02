@@ -1,0 +1,476 @@
+import Fastify from 'fastify';
+import { Redis } from 'ioredis';
+import pg from 'pg';
+import {
+  BreakevenRequestSchema,
+  calculateBreakeven,
+  CreatePatternSchema,
+  DEFAULT_RISK_FREE_RATE,
+  REDIS_KEYS,
+  SUPPORTED_TIMEFRAMES,
+  timeToExpiryYears,
+  whatIfOptionPrice,
+  type Candle,
+  type IndexQuote,
+  type OptionChainAnalytics,
+  type PatternConfig,
+  type TickEnvelope,
+  type Timeframe
+} from '@paper-trade/shared';
+import { z } from 'zod';
+import { CandleAggregator } from './candleAggregator.js';
+import { computeIndicators } from './indicators.js';
+import { analyzeOptionChain, type RawOptionChainInput } from './optionAnalytics.js';
+import { detectPatternsForCandle } from './patternEngine.js';
+
+const PORT = Number(process.env.PORT ?? 4002);
+const REDIS_URL = process.env.REDIS_URL ?? 'redis://localhost:6379';
+const DATABASE_URL =
+  process.env.DATABASE_URL ?? 'postgres://paper_trade:paper_trade_secret@localhost:5432/paper_trade';
+const RISK_FREE_RATE = Number(process.env.RISK_FREE_RATE ?? DEFAULT_RISK_FREE_RATE);
+const STREAM_GROUP = 'analytics_group';
+const STREAM_CONSUMER = 'analytics-1';
+
+const WhatIfSchema = z.object({
+  spot: z.number().positive(),
+  strike: z.number().positive(),
+  expiry: z.string().min(6),
+  volatility: z.number().positive().max(5),
+  optionType: z.enum(['CE', 'PE']),
+  spotShift: z.number().default(0),
+  hoursElapsed: z.number().min(0).default(0),
+  ivShiftPct: z.number().default(0)
+});
+
+async function loadPatternConfigs(pool: pg.Pool): Promise<PatternConfig[]> {
+  const res = await pool.query<{
+    id: string;
+    name: string;
+    base_pattern: PatternConfig['basePattern'];
+    is_pinned: boolean;
+    enabled: boolean;
+    timeframes: Timeframe[];
+    rules_json: PatternConfig['rules'];
+  }>(
+    `SELECT id, name, base_pattern, is_pinned, enabled, timeframes, rules_json
+     FROM pattern_configs
+     ORDER BY is_pinned DESC, created_at ASC`
+  );
+  return res.rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    basePattern: r.base_pattern,
+    isPinned: r.is_pinned,
+    enabled: r.enabled,
+    timeframes: r.timeframes,
+    rules: r.rules_json ?? {}
+  }));
+}
+
+async function main(): Promise<void> {
+  const app = Fastify({ logger: true });
+  const redis = new Redis(REDIS_URL);
+  const streamRedis = new Redis(REDIS_URL);
+  const pool = new pg.Pool({ connectionString: DATABASE_URL });
+
+  const aggregator = new CandleAggregator();
+  const latestChains = new Map<string, OptionChainAnalytics>();
+  let patternConfigs = await loadPatternConfigs(pool).catch(() => [] as PatternConfig[]);
+  let processedTicks = 0;
+
+  // Bootstrap candles from Postgres on startup
+  const seedCandlesRes = await pool
+    .query<{
+      symbol: string;
+      timeframe: Timeframe;
+      ts: Date;
+      open: string;
+      high: string;
+      low: string;
+      close: string;
+      volume: string;
+      vwap: string | null;
+      is_closed: boolean;
+    }>(
+      `SELECT symbol, timeframe, ts, open, high, low, close, volume, vwap, is_closed
+       FROM candles
+       ORDER BY ts DESC
+       LIMIT 1500`
+    )
+    .catch(() => ({ rows: [] }));
+
+  const grouped = new Map<string, Candle[]>();
+  for (const row of seedCandlesRes.rows) {
+    const key = `${row.symbol}::${row.timeframe}`;
+    const arr = grouped.get(key) ?? [];
+    arr.push({
+      symbol: row.symbol,
+      timeframe: row.timeframe,
+      ts: Math.floor(new Date(row.ts).getTime() / 1000),
+      open: Number(row.open),
+      high: Number(row.high),
+      low: Number(row.low),
+      close: Number(row.close),
+      volume: Number(row.volume),
+      vwap: row.vwap !== null ? Number(row.vwap) : undefined,
+      isClosed: row.is_closed
+    });
+    grouped.set(key, arr);
+  }
+
+  for (const [k, bars] of grouped.entries()) {
+    const [symbol, tf] = k.split('::') as [string, Timeframe];
+    aggregator.seedSeries(symbol, tf, bars);
+    const series = aggregator.getSeries(symbol, tf);
+    const indicators = computeIndicators(series);
+    await redis.set(
+      REDIS_KEYS.cacheCandles(symbol, tf),
+      JSON.stringify({ symbol, timeframe: tf, candles: series, indicators, mode: 'REPLAY', isStale: false }),
+      'EX',
+      300
+    );
+  }
+
+  // Ensure Redis consumer group exists
+  try {
+    await streamRedis.xgroup('CREATE', REDIS_KEYS.STREAM_TICKS, STREAM_GROUP, '0', 'MKSTREAM');
+  } catch (err) {
+    if (!(err as Error).message.includes('BUSYGROUP')) {
+      app.log.warn({ err }, 'xgroup init note');
+    }
+  }
+
+  const persistCandle = async (c: Candle): Promise<void> => {
+    await pool.query(
+      `INSERT INTO candles (symbol, timeframe, ts, open, high, low, close, volume, vwap, is_closed)
+       VALUES ($1, $2, to_timestamp($3), $4, $5, $6, $7, $8, $9, $10)
+       ON CONFLICT (symbol, timeframe, ts) DO UPDATE
+         SET open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
+             close = EXCLUDED.close, volume = EXCLUDED.volume, vwap = EXCLUDED.vwap,
+             is_closed = EXCLUDED.is_closed`,
+      [c.symbol, c.timeframe, c.ts, c.open, c.high, c.low, c.close, Math.round(c.volume), c.vwap ?? null, c.isClosed]
+    );
+  };
+
+  const handleEnvelope = async (envelope: TickEnvelope): Promise<void> => {
+    processedTicks++;
+    if (envelope.type === 'INDICES') {
+      const indices = envelope.payload as IndexQuote[];
+      const tsSec = Math.floor((Date.parse(envelope.sourceTimestamp) || Date.now()) / 1000);
+
+      for (const idx of indices) {
+        if (!idx.symbol || idx.last <= 0) continue;
+        const aggMap = aggregator.ingestTick(idx.symbol, idx.last, tsSec, 10000);
+        const chainKey = idx.symbol.startsWith('NIFTY 50')
+          ? 'NIFTY'
+          : idx.symbol.startsWith('NIFTY BANK')
+            ? 'BANKNIFTY'
+            : idx.symbol.startsWith('NIFTY FIN')
+              ? 'FINNIFTY'
+              : idx.symbol;
+        const activeChain = latestChains.get(chainKey);
+
+        for (const tf of SUPPORTED_TIMEFRAMES) {
+          const { updated, closedBar } = aggMap[tf];
+          const series = aggregator.getSeries(idx.symbol, tf);
+          const indicators = computeIndicators(series);
+          const lastInd = indicators[indicators.length - 1];
+          if (lastInd?.vwap) updated.vwap = lastInd.vwap;
+
+          await redis.set(
+            REDIS_KEYS.cacheCandles(idx.symbol, tf),
+            JSON.stringify({
+              symbol: idx.symbol,
+              timeframe: tf,
+              candles: series,
+              indicators,
+              mode: envelope.mode,
+              isStale: envelope.isStale
+            }),
+            'EX',
+            300
+          );
+
+          await redis.publish(
+            REDIS_KEYS.PUBSUB_CANDLES,
+            JSON.stringify({ symbol: idx.symbol, timeframe: tf, candle: updated, indicator: lastInd })
+          );
+
+          if (closedBar) {
+            await persistCandle(closedBar);
+            const hits = detectPatternsForCandle({
+              configs: patternConfigs,
+              candles: series.slice(0, -1),
+              indicators: indicators.slice(0, -1),
+              chain: activeChain
+            });
+
+            if (hits.length > 0) {
+              for (const hit of hits) {
+                await pool.query(
+                  `INSERT INTO pattern_hits (pattern_config_id, symbol, timeframe, candle_ts, direction, confidence, confluence_tags)
+                   VALUES ($1, $2, $3, to_timestamp($4), $5, $6, $7)
+                   ON CONFLICT DO NOTHING`,
+                  [
+                    hit.patternConfigId,
+                    hit.symbol,
+                    hit.timeframe,
+                    hit.candleTs,
+                    hit.direction,
+                    hit.confidence,
+                    hit.confluenceTags
+                  ]
+                );
+                await redis.publish(REDIS_KEYS.PUBSUB_PATTERNS, JSON.stringify(hit));
+              }
+              await redis.set(
+                REDIS_KEYS.cachePatterns(idx.symbol, tf),
+                JSON.stringify(hits),
+                'EX',
+                600
+              );
+            }
+          }
+        }
+      }
+    } else if (envelope.type === 'CHAIN') {
+      const raw = envelope.payload as RawOptionChainInput;
+      const analytics = analyzeOptionChain({
+        symbol: envelope.symbol,
+        raw,
+        mode: envelope.mode,
+        sourceTimestamp: envelope.sourceTimestamp,
+        rate: RISK_FREE_RATE,
+        isStale: envelope.isStale
+      });
+      latestChains.set(analytics.symbol, analytics);
+      const serialized = JSON.stringify(analytics);
+      if (analytics.expiry) {
+        await redis.set(REDIS_KEYS.cacheChain(analytics.symbol, analytics.expiry), serialized, 'EX', 120);
+      }
+      await redis.set(REDIS_KEYS.cacheChain(analytics.symbol, 'latest'), serialized, 'EX', 120);
+    }
+  };
+
+  let running = true;
+  const consumeLoop = async () => {
+    while (running) {
+      try {
+        const entries = (await streamRedis.xreadgroup(
+          'GROUP',
+          STREAM_GROUP,
+          STREAM_CONSUMER,
+          'COUNT',
+          '25',
+          'BLOCK',
+          '2000',
+          'STREAMS',
+          REDIS_KEYS.STREAM_TICKS,
+          '>'
+        )) as Array<[string, Array<[string, string[]]>]> | null;
+
+        if (!entries) continue;
+        for (const [, messages] of entries) {
+          for (const [msgId, fields] of messages) {
+            const rawData = fields[1];
+            if (rawData) {
+              const envelope = JSON.parse(rawData) as TickEnvelope;
+              await handleEnvelope(envelope);
+            }
+            await streamRedis.xack(REDIS_KEYS.STREAM_TICKS, STREAM_GROUP, msgId);
+          }
+        }
+      } catch (err) {
+        app.log.warn({ err: (err as Error).message }, 'Stream consumer retry');
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+  };
+  void consumeLoop();
+
+  // HTTP Routes
+  app.get('/healthz', async () => ({ ok: true, service: 'analytics-service' }));
+  app.get('/readyz', async (_req, reply) => {
+    try {
+      await redis.ping();
+      await pool.query('SELECT 1');
+      return { ok: true };
+    } catch (err) {
+      return reply.status(503).send({ ok: false, error: (err as Error).message });
+    }
+  });
+  app.get('/metrics', async () => ({
+    service: 'analytics-service',
+    processedTicks,
+    activeChains: Array.from(latestChains.keys()),
+    patternConfigsCount: patternConfigs.length
+  }));
+
+  app.get<{ Querystring: { symbol?: string; tf?: Timeframe; limit?: string } }>(
+    '/candles',
+    async (req) => {
+      const symbol = (req.query.symbol ?? 'NIFTY 50').toUpperCase();
+      const tf: Timeframe = SUPPORTED_TIMEFRAMES.includes(req.query.tf as Timeframe)
+        ? (req.query.tf as Timeframe)
+        : '5m';
+      const limit = Math.min(600, Math.max(10, Number(req.query.limit ?? 200)));
+
+      let series = aggregator.getSeries(symbol, tf);
+      if (series.length === 0) {
+        const dbRes = await pool.query<{
+          symbol: string;
+          timeframe: Timeframe;
+          ts: Date;
+          open: string;
+          high: string;
+          low: string;
+          close: string;
+          volume: string;
+          vwap: string | null;
+          is_closed: boolean;
+        }>(
+          `SELECT symbol, timeframe, ts, open, high, low, close, volume, vwap, is_closed
+           FROM candles WHERE symbol = $1 AND timeframe = $2
+           ORDER BY ts DESC LIMIT $3`,
+          [symbol, tf, limit]
+        );
+        series = dbRes.rows
+          .map((r) => ({
+            symbol: r.symbol,
+            timeframe: r.timeframe,
+            ts: Math.floor(new Date(r.ts).getTime() / 1000),
+            open: Number(r.open),
+            high: Number(r.high),
+            low: Number(r.low),
+            close: Number(r.close),
+            volume: Number(r.volume),
+            vwap: r.vwap !== null ? Number(r.vwap) : undefined,
+            isClosed: r.is_closed
+          }))
+          .reverse();
+      }
+      const sliced = series.slice(-limit);
+      return {
+        symbol,
+        timeframe: tf,
+        candles: sliced,
+        indicators: computeIndicators(sliced),
+        mode: 'REPLAY',
+        isStale: false
+      };
+    }
+  );
+
+  app.get<{ Params: { symbol: string }; Querystring: { expiry?: string } }>(
+    '/option-chain/:symbol',
+    async (req, reply) => {
+      const upper = req.params.symbol.toUpperCase();
+      const expiry = req.query.expiry ?? 'latest';
+      const cached = await redis.get(REDIS_KEYS.cacheChain(upper, expiry));
+      if (cached) return JSON.parse(cached);
+      const mem = latestChains.get(upper);
+      if (mem) return mem;
+      return reply.status(404).send({ error: `No option chain data yet for ${upper}` });
+    }
+  );
+
+  app.post('/analytics/breakeven', async (req, reply) => {
+    const parsed = BreakevenRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: parsed.error.flatten() });
+    }
+    const body = parsed.data;
+    if (!body.atr5m) {
+      const nifty5m = aggregator.getSeries('NIFTY 50', '5m');
+      const inds = computeIndicators(nifty5m);
+      const latestAtr = inds[inds.length - 1]?.atr14;
+      if (latestAtr) body.atr5m = latestAtr;
+    }
+    return calculateBreakeven(body);
+  });
+
+  app.post('/analytics/what-if', async (req, reply) => {
+    const parsed = WhatIfSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: parsed.error.flatten() });
+    }
+    const { spot, strike, expiry, volatility, optionType, spotShift, hoursElapsed, ivShiftPct } =
+      parsed.data;
+    return whatIfOptionPrice({
+      spot,
+      strike,
+      timeYears: timeToExpiryYears(expiry),
+      rate: RISK_FREE_RATE,
+      volatility,
+      optionType,
+      spotShift,
+      hoursElapsed,
+      ivShiftPct
+    });
+  });
+
+  app.get('/patterns', async () => loadPatternConfigs(pool));
+
+  app.post('/patterns', async (req, reply) => {
+    const parsed = CreatePatternSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: parsed.error.flatten() });
+    }
+    const d = parsed.data;
+    const res = await pool.query(
+      `INSERT INTO pattern_configs (name, base_pattern, is_pinned, enabled, timeframes, rules_json)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+       ON CONFLICT (name) DO UPDATE
+         SET base_pattern = EXCLUDED.base_pattern,
+             is_pinned = EXCLUDED.is_pinned,
+             enabled = EXCLUDED.enabled,
+             timeframes = EXCLUDED.timeframes,
+             rules_json = EXCLUDED.rules_json
+       RETURNING id, name, base_pattern, is_pinned, enabled, timeframes, rules_json`,
+      [d.name, d.basePattern, d.isPinned, d.enabled, d.timeframes, JSON.stringify(d.rules)]
+    );
+    patternConfigs = await loadPatternConfigs(pool);
+    return res.rows[0];
+  });
+
+  app.delete<{ Params: { id: string } }>('/patterns/:id', async (req) => {
+    await pool.query('DELETE FROM pattern_configs WHERE id = $1', [req.params.id]);
+    patternConfigs = await loadPatternConfigs(pool);
+    return { deleted: true };
+  });
+
+  app.get<{ Querystring: { symbol?: string; tf?: string } }>('/pattern-hits', async (req) => {
+    const symbol = (req.query.symbol ?? 'NIFTY 50').toUpperCase();
+    const tf = req.query.tf ?? '5m';
+    const res = await pool.query(
+      `SELECT h.id, h.pattern_config_id, c.name AS pattern_name, h.symbol, h.timeframe,
+              EXTRACT(EPOCH FROM h.candle_ts)::bigint AS candle_ts,
+              h.direction, h.confidence::float, h.confluence_tags, h.ai_summary
+       FROM pattern_hits h
+       JOIN pattern_configs c ON c.id = h.pattern_config_id
+       WHERE h.symbol = $1 AND h.timeframe = $2
+       ORDER BY h.candle_ts DESC
+       LIMIT 50`,
+      [symbol, tf]
+    );
+    return res.rows;
+  });
+
+  const shutdown = async () => {
+    running = false;
+    await app.close();
+    redis.disconnect();
+    streamRedis.disconnect();
+    await pool.end();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+
+  await app.listen({ port: PORT, host: '0.0.0.0' });
+}
+
+main().catch((err) => {
+  console.error('[analytics-service] Fatal:', err);
+  process.exit(1);
+});

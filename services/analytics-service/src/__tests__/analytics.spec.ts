@@ -1,0 +1,138 @@
+import { describe, expect, it } from 'vitest';
+import type { Candle, PatternConfig } from '@paper-trade/shared';
+import { CandleAggregator } from '../candleAggregator.js';
+import { computeIndicators } from '../indicators.js';
+import { analyzeOptionChain } from '../optionAnalytics.js';
+import { detectPatternsForCandle } from '../patternEngine.js';
+
+function makeSeries(count: number, startTs = 1796100000): Candle[] {
+  const out: Candle[] = [];
+  let price = 25850;
+  for (let i = 0; i < count; i++) {
+    const open = price;
+    const close = open + (i % 3 === 0 ? -3 : 6);
+    out.push({
+      symbol: 'NIFTY 50',
+      timeframe: '5m',
+      ts: startTs + i * 300,
+      open,
+      high: Math.max(open, close) + 8,
+      low: Math.min(open, close) - 6,
+      close,
+      volume: 1_000_000 + i * 10_000,
+      isClosed: true
+    });
+    price = close;
+  }
+  return out;
+}
+
+describe('@paper-trade/analytics-service', () => {
+  it('aggregates ticks across multiple timeframes and closes rolled buckets', () => {
+    const agg = new CandleAggregator();
+    const r1 = agg.ingestTick('NIFTY 50', 25900, 1796100010, 100);
+    expect(r1['1m'].closedBar).toBeNull();
+    expect(r1['5m'].updated.open).toBe(25900);
+
+    const r2 = agg.ingestTick('NIFTY 50', 25925, 1796100075, 200); // next 1m bucket, same 5m bucket
+    expect(r2['1m'].closedBar?.close).toBe(25900);
+    expect(r2['5m'].closedBar).toBeNull();
+    expect(r2['5m'].updated.high).toBe(25925);
+  });
+
+  it('computes EMA, RSI, MACD, Bollinger Bands, ATR, and VWAP', () => {
+    const series = makeSeries(60);
+    const inds = computeIndicators(series);
+    const last = inds[inds.length - 1]!;
+    expect(last.ema9).toBeDefined();
+    expect(last.ema21).toBeDefined();
+    expect(last.ema50).toBeDefined();
+    expect(last.rsi14).toBeGreaterThan(0);
+    expect(last.rsi14).toBeLessThan(100);
+    expect(last.macd).toBeDefined();
+    expect(last.bb?.upper).toBeGreaterThan(last.bb!.lower);
+    expect(last.atr14).toBeGreaterThan(0);
+    expect(last.vwap).toBeGreaterThan(25000);
+  });
+
+  it('computes Option Chain PCR, Max Pain, OI walls, and BSM Greeks', () => {
+    const chain = analyzeOptionChain({
+      symbol: 'NIFTY',
+      mode: 'REPLAY',
+      sourceTimestamp: '2026-12-03T05:00:00.000Z',
+      raw: {
+        expiryDates: ['08-Dec-2026'],
+        underlyingValue: 25910,
+        rows: [
+          {
+            strikePrice: 25800,
+            expiryDate: '08-Dec-2026',
+            CE: { lastPrice: 230, openInterest: 900_000, impliedVolatility: 14.5 },
+            PE: { lastPrice: 95, openInterest: 3_200_000, impliedVolatility: 15.2 }
+          },
+          {
+            strikePrice: 25900,
+            expiryDate: '08-Dec-2026',
+            CE: { lastPrice: 165, openInterest: 2_100_000, impliedVolatility: 14.2 },
+            PE: { lastPrice: 135, openInterest: 2_400_000, impliedVolatility: 14.9 }
+          },
+          {
+            strikePrice: 26000,
+            expiryDate: '08-Dec-2026',
+            CE: { lastPrice: 105, openInterest: 4_000_000, impliedVolatility: 13.8 },
+            PE: { lastPrice: 195, openInterest: 800_000, impliedVolatility: 15.0 }
+          }
+        ]
+      }
+    });
+
+    expect(chain.atmStrike).toBe(25900);
+    expect(chain.atmStraddlePrice).toBe(300);
+    expect(chain.topCallWalls[0]?.strike).toBe(26000);
+    expect(chain.topPutWalls[0]?.strike).toBe(25800);
+    expect(chain.maxPain).toBe(25900);
+    expect(chain.pcrOi).toBeCloseTo(6_400_000 / 7_000_000, 2);
+    expect(chain.rows[1]?.ce?.greeks.delta).toBeGreaterThan(0.4);
+  });
+
+  it('detects pinned/custom 5m candlestick patterns with confluence tags', () => {
+    const candles = makeSeries(25);
+    const lastTs = candles[candles.length - 1]!.ts;
+    const pinbar: Candle = {
+      symbol: 'NIFTY 50',
+      timeframe: '5m',
+      ts: lastTs + 300,
+      open: 25905,
+      high: 25912,
+      low: 25860,
+      close: 25910,
+      volume: 3_200_000,
+      isClosed: true
+    };
+    const fullSeries = [...candles, pinbar];
+    const indicators = computeIndicators(fullSeries);
+
+    const configs: PatternConfig[] = [
+      {
+        id: 'pat-1',
+        name: 'My Favorite Pinbar',
+        basePattern: 'BULLISH_PINBAR_HAMMER',
+        isPinned: true,
+        enabled: true,
+        timeframes: ['5m'],
+        rules: { minWickToBody: 2.0, minVolumeRatioVs20SMA: 1.2 }
+      }
+    ];
+
+    const hits = detectPatternsForCandle({
+      configs,
+      candles: fullSeries,
+      indicators
+    });
+
+    expect(hits).toHaveLength(1);
+    expect(hits[0]?.patternName).toBe('My Favorite Pinbar');
+    expect(hits[0]?.direction).toBe('BULLISH');
+    expect(hits[0]?.confluenceTags).toContain('HIGH_VOLUME');
+  });
+});
