@@ -3,17 +3,38 @@
 @tailwind utilities;
 
 :root {
-  --bg-canvas: #0B0D10;
-  --bg-surface: #12151B;
-  --bg-elevated: #191E26;
-  --border-hairline: #1E242E;
-  --text-primary: #EAECEF;
-  --text-secondary: #949BA6;
-  --text-muted: #5F6773;
-  --accent-primary: #3B82F6;
-  --color-bull: #16A34A;
-  --color-bear: #DC2626;
-  --color-theta: #D97706;
+  --bg-canvas: 248 250 252;
+  --bg-surface: 255 255 255;
+  --bg-elevated: 243 244 246;
+  --border-hairline: 229 231 235;
+  --text-primary: 17 24 39;
+  --text-secondary: 75 85 99;
+  --text-muted: 107 114 128;
+  --accent-primary: 37 99 235;
+  --color-bull: 0 179 134;
+  --color-bull-text: 5 150 105;
+  --color-bear: 235 91 60;
+  --color-bear-text: 220 38 38;
+  --color-amber: 217 119 6;
+  --color-amber-text: 180 83 9;
+  color-scheme: light;
+}
+
+:root.dark {
+  --bg-canvas: 11 13 16;
+  --bg-surface: 18 21 27;
+  --bg-elevated: 25 30 38;
+  --border-hairline: 30 36 46;
+  --text-primary: 234 236 239;
+  --text-secondary: 148 155 166;
+  --text-muted: 95 103 115;
+  --accent-primary: 59 130 246;
+  --color-bull: 8 153 129;
+  --color-bull-text: 34 197 94;
+  --color-bear: 242 54 69;
+  --color-bear-text: 239 68 68;
+  --color-amber: 217 119 6;
+  --color-amber-text: 245 158 11;
   color-scheme: dark;
 }
 
@@ -21,8 +42,8 @@ html,
 body,
 #root {
   height: 100%;
-  background-color: var(--bg-canvas);
-  color: var(--text-primary);
+  background-color: rgb(var(--bg-surface));
+  color: rgb(var(--text-primary));
   font-family: 'IBM Plex Sans', system-ui, sans-serif;
 }
 
@@ -30,32 +51,41 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
 *:focus-visible {
-  outline: 2px solid var(--accent-primary);
+  outline: 2px solid rgb(var(--accent-primary));
   outline-offset: 2px;
 }
 
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
 }
 
 ::-webkit-scrollbar-track {
-  background: var(--bg-canvas);
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #252C38;
-  border-radius: 3px;
+  background: rgb(var(--border-hairline));
+  border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #333D4D;
+  background: rgb(var(--text-muted) / 0.5);
 }
 
 @keyframes tickPulseUp {
   0% {
-    background-color: rgba(22, 163, 74, 0.22);
+    background-color: rgba(0, 179, 134, 0.16);
   }
   100% {
     background-color: transparent;
@@ -64,7 +94,7 @@ body,
 
 @keyframes tickPulseDown {
   0% {
-    background-color: rgba(220, 38, 38, 0.22);
+    background-color: rgba(235, 91, 60, 0.16);
   }
   100% {
     background-color: transparent;

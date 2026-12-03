@@ -21,7 +21,8 @@ export function OrderTicket({
   selectedLeg,
   positions,
   onBreakevenComputed,
-  onPlaceOrder
+  onPlaceOrder,
+  onDismiss
 }: {
   mode: TradingMode;
   spot: number;
@@ -29,6 +30,7 @@ export function OrderTicket({
   positions: Position[];
   onBreakevenComputed: (be: BreakevenResult | null) => void;
   onPlaceOrder: (order: CreateOrderInput) => Promise<void>;
+  onDismiss?: () => void;
 }) {
   const [side, setSide] = useState<OrderSide>('BUY');
   const [orderType, setOrderType] = useState<OrderType>('BRACKET');
@@ -211,22 +213,33 @@ export function OrderTicket({
   };
 
   return (
-    <section className="bg-surface border border-hairline rounded-lg p-4 space-y-4">
+    <section className="bg-surface p-3.5 space-y-3 border-t border-hairline">
       <header className="flex items-center justify-between gap-2">
         <div>
-          <div className="text-sm font-semibold text-ink-primary">
+          <div className="text-xs font-semibold text-ink-primary">
             {selectedLeg.underlying} {selectedLeg.strike} {selectedLeg.optionType}
           </div>
           <div className="text-[11px] font-mono text-ink-muted">
-            {selectedLeg.expiry} · LTP ₹{entryPrice.toFixed(2)} · Δ{' '}
-            {selectedLeg.quote.greeks.delta.toFixed(2)} · IV{' '}
+            LTP ₹{entryPrice.toFixed(2)} · Δ {selectedLeg.quote.greeks.delta.toFixed(2)} · IV{' '}
             {selectedLeg.quote.impliedVolatility.toFixed(1)}%
           </div>
         </div>
-        <Button size="sm" variant="secondary" onClick={() => setWhatIfOpen(true)}>
-          <Sliders className="w-3.5 h-3.5" />
-          What-If
-        </Button>
+        <div className="flex items-center gap-1.5">
+          <Button size="sm" variant="secondary" onClick={() => setWhatIfOpen(true)}>
+            <Sliders className="w-3.5 h-3.5" />
+            What-If
+          </Button>
+          {onDismiss && (
+            <button
+              type="button"
+              onClick={onDismiss}
+              className="px-2 h-8 rounded text-xs text-ink-muted hover:text-ink-primary hover:bg-elevated"
+              title="Minimize order ticket"
+            >
+              ×
+            </button>
+          )}
+        </div>
       </header>
 
       <form onSubmit={handleSubmit} className="space-y-3">

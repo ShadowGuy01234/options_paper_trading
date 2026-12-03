@@ -16,14 +16,23 @@ import type {
 } from '@paper-trade/shared';
 import { api, clearStoredToken, connectGatewayWs, getStoredToken, setStoredToken } from './lib/api';
 import { WorkspaceShell } from './components/layout/WorkspaceShell';
-import { CandleWorkspace, type ChartPatternMarker } from './components/chart/CandleWorkspace';
-import { OptionChain, type SelectedOptionLeg } from './components/options/OptionChain';
-import { OrderTicket } from './components/trading/OrderTicket';
-import { PortfolioDock } from './components/trading/PortfolioDock';
+import {
+  RightTerminalDock,
+  type AiSubTab,
+  type RightDockTab
+} from './components/layout/RightTerminalDock';
+import {
+  CandleWorkspace,
+  type ChartPatternMarker,
+  type ChartTheme
+} from './components/chart/CandleWorkspace';
+import type { SelectedOptionLeg } from './components/options/OptionChain';
 import { MacroDrawer } from './components/macro/MacroDrawer';
 import { CustomPatternModal } from './components/patterns/CustomPatternModal';
-import { CopilotDrawer, type AiAlertItem } from './components/ai/CopilotDrawer';
+import type { AiAlertItem } from './components/ai/CopilotDrawer';
 import { Button } from './components/ui/Primitives';
+
+const THEME_STORAGE_KEY = 'pt_theme';
 
 export default function App() {
   const [token, setToken] = useState(getStoredToken());
@@ -31,8 +40,31 @@ export default function App() {
   const [password, setPassword] = useState('');
   const [loginErr, setLoginErr] = useState<string | null>(null);
 
+  const [theme, setTheme] = useState<ChartTheme>(() => {
+    try {
+      return localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', theme === 'dark' ? '#0B0D10' : '#FFFFFF');
+    }
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
   const [activeSymbol, setActiveSymbol] = useState('NIFTY 50');
   const [timeframe, setTimeframe] = useState<Timeframe>('5m');
+  const [selectedExpiry, setSelectedExpiry] = useState<string | undefined>(undefined);
+
   const [indices, setIndices] = useState<IndexQuote[]>([]);
   const [macro, setMacro] = useState<MacroSnapshot | undefined>();
   const [replayStatus, setReplayStatus] = useState<ReplayStatus | null>(null);
@@ -54,8 +86,11 @@ export default function App() {
 
   const [wsConnected, setWsConnected] = useState(false);
   const [rttMs, setRttMs] = useState<number | null>(null);
+
+  const [rightPanelOpen, setRightPanelOpen] = useState(true);
+  const [rightTab, setRightTab] = useState<RightDockTab>('CHAIN');
+  const [aiSubTab, setAiSubTab] = useState<AiSubTab>('BRIEFING');
   const [macroOpen, setMacroOpen] = useState(false);
-  const [copilotOpen, setCopilotOpen] = useState(false);
   const [patternModalOpen, setPatternModalOpen] = useState(false);
   const [briefingText, setBriefingText] = useState('');
   const [rangeResult, setRangeResult] = useState<{ label: string; text: string } | null>(null);
@@ -87,14 +122,14 @@ export default function App() {
       api.getReplayStatus().catch(() => null),
       api.getIndices().catch(() => ({ payload: [] })),
       api.getMacro().catch(() => ({ payload: undefined })),
-      api.getOptionChain(chainSymbol).catch(() => null),
+      api.getOptionChain(chainSymbol, selectedExpiry).catch(() => null),
       api.getPatterns().catch(() => []),
       api.getPatternHits(activeSymbol, timeframe).catch(() => []),
       api.getAiAlerts().catch(() => [])
     ]);
 
     const resolvedMode: TradingMode = rStatus?.mode ?? 'REPLAY';
-    const cRes = await api.getCandles(activeSymbol, timeframe, 250, resolvedMode).catch(() => null);
+    const cRes = await api.getCandles(activeSymbol, timeframe, 400, resolvedMode).catch(() => null);
 
     if (rStatus) setReplayStatus(rStatus);
     if (idxRes?.payload) setIndices(idxRes.payload);
@@ -110,7 +145,7 @@ export default function App() {
     );
     setAlerts(alts);
     await loadTradingState(resolvedMode).catch(() => undefined);
-  }, [activeSymbol, chainSymbol, timeframe, loadTradingState]);
+  }, [activeSymbol, chainSymbol, selectedExpiry, timeframe, loadTradingState]);
 
   useEffect(() => {
     if (!token) return;
@@ -127,7 +162,9 @@ export default function App() {
           if (env.payload) setMacro(env.payload);
         } else if (frame.type === 'chain') {
           const ch = frame.data as OptionChainAnalytics;
-          if (ch.symbol === chainSymbol) setChain(ch);
+          if (ch.symbol === chainSymbol && (!selectedExpiry || ch.expiry === selectedExpiry)) {
+            setChain(ch);
+          }
         } else if (frame.type === 'candles') {
           const upd = frame.data as {
             symbol: string;
@@ -176,27 +213,30 @@ export default function App() {
     );
 
     return disconnect;
-  }, [token, activeSymbol, chainSymbol, timeframe, mode, bootstrap, loadTradingState]);
+  }, [token, activeSymbol, chainSymbol, selectedExpiry, timeframe, mode, bootstrap, loadTradingState]);
 
-  // Ctrl+K shortcut for AI Co-Pilot drawer
+  // Ctrl+K shortcut toggles AI Co-Pilot tab in the right dock
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setCopilotOpen((o) => {
-          if (!o) setUnreadAlerts(0);
-          return !o;
-        });
+        setUnreadAlerts(0);
+        setRightTab('AI');
+        setRightPanelOpen((o) => (rightTab === 'AI' ? !o : true));
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [rightTab]);
+
+  const activeIdx = useMemo(
+    () => indices.find((i) => i.symbol.toUpperCase() === activeSymbol.toUpperCase()),
+    [indices, activeSymbol]
+  );
 
   const spot = useMemo(() => {
-    const idx = indices.find((i) => i.symbol.toUpperCase() === activeSymbol.toUpperCase());
-    return idx?.last ?? chain?.spotPrice ?? candles[candles.length - 1]?.close ?? 25900;
-  }, [indices, activeSymbol, chain, candles]);
+    return activeIdx?.last ?? chain?.spotPrice ?? candles[candles.length - 1]?.close ?? 25670;
+  }, [activeIdx, chain, candles]);
 
   const unrealizedPnl = useMemo(() => {
     return positions.reduce((sum, p) => {
@@ -206,6 +246,13 @@ export default function App() {
       return sum + (ltp - p.avgPrice) * p.netQty;
     }, 0);
   }, [positions, chain]);
+
+  const handleSelectSymbol = (nextSymbol: string) => {
+    setActiveSymbol(nextSymbol);
+    setSelectedExpiry(undefined);
+    setSelectedLeg(null);
+    setActiveBreakeven(null);
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -224,32 +271,35 @@ export default function App() {
       <div className="min-h-screen bg-canvas flex items-center justify-center p-4">
         <form
           onSubmit={handleLogin}
-          className="w-full max-w-sm bg-surface border border-hairline rounded-lg p-6 space-y-4"
+          className="w-full max-w-sm bg-surface border border-hairline rounded-lg p-6 space-y-4 shadow-sm"
         >
-          <div>
-            <h1 className="text-lg font-semibold text-ink-primary">Paper Trade Terminal</h1>
-            <p className="text-xs text-ink-secondary mt-1">
-              Sign in with your configured gateway credentials.
-            </p>
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-full bg-gradient-to-br from-[#00D09C] to-[#2563EB] flex items-center justify-center">
+              <div className="w-3.5 h-3.5 rounded-full border-2 border-white/90" />
+            </div>
+            <div>
+              <h1 className="text-base font-semibold text-ink-primary">Terminal</h1>
+              <p className="text-xs text-ink-secondary">Options &amp; Paper Trading Desk</p>
+            </div>
           </div>
-          <div className="space-y-3">
+          <div className="space-y-3 pt-1">
             <input
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               placeholder="Username"
-              className="w-full h-10 px-3 rounded bg-canvas border border-hairline text-sm text-ink-primary"
+              className="w-full h-10 px-3 rounded-md bg-canvas border border-hairline text-sm text-ink-primary"
             />
             <input
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Password"
-              className="w-full h-10 px-3 rounded bg-canvas border border-hairline text-sm text-ink-primary"
+              className="w-full h-10 px-3 rounded-md bg-canvas border border-hairline text-sm text-ink-primary"
             />
           </div>
           {loginErr && <p className="text-xs text-bear-text">{loginErr}</p>}
           <Button type="submit" variant="primary" className="w-full">
-            Enter Trading Desk
+            Enter Trading Terminal
           </Button>
         </form>
       </div>
@@ -259,14 +309,14 @@ export default function App() {
   return (
     <WorkspaceShell
       activeSymbol={activeSymbol}
-      onSelectSymbol={setActiveSymbol}
+      onSelectSymbol={handleSelectSymbol}
       indices={indices}
       macro={macro}
       replayStatus={replayStatus}
       onReplayControl={async (body) => {
         const next = await api.controlReplay(body);
         setReplayStatus(next);
-        const cRes = await api.getCandles(activeSymbol, timeframe, 250, next.mode).catch(() => null);
+        const cRes = await api.getCandles(activeSymbol, timeframe, 400, next.mode).catch(() => null);
         if (cRes) {
           setCandles(cRes.candles);
           setIndicators(cRes.indicators);
@@ -278,81 +328,130 @@ export default function App() {
       account={account}
       unrealizedPnl={unrealizedPnl}
       unreadAlerts={unreadAlerts}
+      theme={theme}
+      onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
       onOpenMacro={() => setMacroOpen(true)}
-      onOpenCopilot={() => {
+      onOpenAlerts={() => {
         setUnreadAlerts(0);
-        setCopilotOpen(true);
+        setRightTab('AI');
+        setAiSubTab('ALERTS');
+        setRightPanelOpen(true);
       }}
       onLogout={() => {
         clearStoredToken();
         setToken('');
       }}
     >
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        {/* Left 65% (8 cols): Chart + Tabbed Portfolio/Ledger Dock */}
-        <div className="lg:col-span-8 flex flex-col gap-4 min-w-0">
-          <CandleWorkspace
-            symbol={activeSymbol}
-            timeframe={timeframe}
-            onSelectTimeframe={setTimeframe}
-            candles={candles}
-            indicators={indicators}
-            patternMarkers={patternMarkers}
-            activeBreakeven={activeBreakeven}
-            onOpenPatternStudio={() => setPatternModalOpen(true)}
-            onAskRange={async (fromTs, toTs, question) => {
-              const res = await api.analyzeRange({
-                symbol: activeSymbol,
-                timeframe,
-                fromTs,
-                toTs,
-                question
-              });
-              setRangeResult({
-                label: `${activeSymbol} ${timeframe} · ${new Date(fromTs * 1000).toISOString().slice(11, 16)} → ${new Date(toTs * 1000).toISOString().slice(11, 16)}`,
-                text: res.text
-              });
-              setCopilotOpen(true);
-            }}
-          />
+      {/* Left/Center: Edge-to-edge TradingView Chart with Left Tool Rail & Position Hold */}
+      <CandleWorkspace
+        symbol={activeSymbol}
+        onSelectSymbol={handleSelectSymbol}
+        activeQuote={activeIdx}
+        timeframe={timeframe}
+        onSelectTimeframe={setTimeframe}
+        candles={candles}
+        indicators={indicators}
+        patternMarkers={patternMarkers}
+        activeBreakeven={activeBreakeven}
+        theme={theme}
+        rightPanelOpen={rightPanelOpen}
+        onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
+        onOpenPatternStudio={() => setPatternModalOpen(true)}
+        onAskRange={async (fromTs, toTs, question) => {
+          const res = await api.analyzeRange({
+            symbol: activeSymbol,
+            timeframe,
+            fromTs,
+            toTs,
+            question
+          });
+          setRangeResult({
+            label: `${activeSymbol} ${timeframe} · ${new Date(fromTs * 1000).toLocaleTimeString('en-IN', {
+              timeZone: 'Asia/Kolkata',
+              hour: '2-digit',
+              minute: '2-digit',
+              hour12: false
+            })} → ${new Date(toTs * 1000).toLocaleTimeString('en-IN', {
+              timeZone: 'Asia/Kolkata',
+              hour: '2-digit',
+              minute: '2-digit',
+              hour12: false
+            })} IST`,
+            text: res.text
+          });
+          setRightTab('AI');
+          setAiSubTab('RANGE');
+          setRightPanelOpen(true);
+        }}
+      />
 
-          <PortfolioDock
-            positions={positions}
-            orders={orders}
-            executions={executions}
-            journal={journal}
-            chain={chain}
-            onSquareOff={async (key) => {
-              await api.squareOffPosition(key, mode);
-              await loadTradingState(mode);
-            }}
-            onFlattenAll={async () => {
-              await api.flattenPositions(mode);
-              await loadTradingState(mode);
-            }}
-            onCancelOrder={async (id) => {
-              await api.cancelOrder(id);
-              await loadTradingState(mode);
-            }}
-          />
-        </div>
-
-        {/* Right 35% (4 cols): Option Chain + Order Ticket & Breakeven */}
-        <div className="lg:col-span-4 flex flex-col gap-4 min-w-0">
-          <OptionChain chain={chain} onSelectLeg={setSelectedLeg} />
-          <OrderTicket
-            mode={mode}
-            spot={spot}
-            selectedLeg={selectedLeg}
-            positions={positions}
-            onBreakevenComputed={setActiveBreakeven}
-            onPlaceOrder={async (ord) => {
-              await api.placeOrder(ord);
-              await loadTradingState(mode);
-            }}
-          />
-        </div>
-      </div>
+      {/* Right Split Drawer + Far-Right Vertical Icon Navigation Rail */}
+      <RightTerminalDock
+        open={rightPanelOpen}
+        onToggleOpen={() => setRightPanelOpen((v) => !v)}
+        activeTab={rightTab}
+        onSelectTab={(t) => {
+          if (t === 'AI') setUnreadAlerts(0);
+          setRightTab(t);
+        }}
+        mode={mode}
+        spot={spot}
+        activeSymbol={activeSymbol}
+        chainSymbol={chainSymbol}
+        onSelectSymbol={handleSelectSymbol}
+        onSelectExpiry={async (exp) => {
+          setSelectedExpiry(exp);
+          const ch = await api.getOptionChain(chainSymbol, exp).catch(() => null);
+          if (ch) setChain(ch);
+        }}
+        indices={indices}
+        macro={macro}
+        chain={chain}
+        selectedLeg={selectedLeg}
+        onSelectLeg={setSelectedLeg}
+        onDismissLeg={() => setSelectedLeg(null)}
+        onBreakevenComputed={setActiveBreakeven}
+        onPlaceOrder={async (ord) => {
+          await api.placeOrder(ord);
+          await loadTradingState(mode);
+        }}
+        account={account}
+        positions={positions}
+        orders={orders}
+        executions={executions}
+        journal={journal}
+        onSquareOff={async (key) => {
+          await api.squareOffPosition(key, mode);
+          await loadTradingState(mode);
+        }}
+        onFlattenAll={async () => {
+          await api.flattenPositions(mode);
+          await loadTradingState(mode);
+        }}
+        onCancelOrder={async (id) => {
+          await api.cancelOrder(id);
+          await loadTradingState(mode);
+        }}
+        onResetAccount={async () => {
+          const fresh = await api.resetAccount(mode);
+          setAccount(fresh);
+          await loadTradingState(mode);
+        }}
+        briefingText={briefingText}
+        onRefreshBriefing={async () => {
+          const res = await api.getBriefing(activeSymbol, mode);
+          setBriefingText(res.text);
+        }}
+        alerts={alerts}
+        unreadAlerts={unreadAlerts}
+        rangeResult={rangeResult}
+        onSendChat={async (msg) => {
+          const res = await api.chatAi(activeSymbol, mode, msg);
+          return res.text;
+        }}
+        aiSubTab={aiSubTab}
+        onSelectAiSubTab={setAiSubTab}
+      />
 
       <MacroDrawer open={macroOpen} onClose={() => setMacroOpen(false)} macro={macro} />
 
@@ -367,23 +466,6 @@ export default function App() {
         onDelete={async (id) => {
           await api.deletePattern(id);
           setPatterns(await api.getPatterns());
-        }}
-      />
-
-      <CopilotDrawer
-        open={copilotOpen}
-        onClose={() => setCopilotOpen(false)}
-        symbol={activeSymbol}
-        briefingText={briefingText}
-        onRefreshBriefing={async () => {
-          const res = await api.getBriefing(activeSymbol, mode);
-          setBriefingText(res.text);
-        }}
-        alerts={alerts}
-        rangeResult={rangeResult}
-        onSendChat={async (msg) => {
-          const res = await api.chatAi(activeSymbol, mode, msg);
-          return res.text;
         }}
       />
     </WorkspaceShell>

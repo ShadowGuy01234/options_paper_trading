@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { OptionChainAnalytics, OptionSideQuote } from '@paper-trade/shared';
-import { Badge } from '../ui/Primitives';
+import { ChevronDown, GripVertical, Sigma, SlidersHorizontal, X } from 'lucide-react';
 
 export interface SelectedOptionLeg {
   underlying: string;
@@ -17,43 +17,133 @@ function formatOi(v: number): string {
   return String(v);
 }
 
+function formatExpiryLabel(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' });
+}
+
 export function OptionChain({
   chain,
-  onSelectLeg
+  chainSymbol,
+  onSelectChainSymbol,
+  onSelectExpiry,
+  selectedLeg,
+  onSelectLeg,
+  onClose
 }: {
   chain: OptionChainAnalytics | null;
+  chainSymbol: string;
+  onSelectChainSymbol?: (sym: string) => void;
+  onSelectExpiry?: (expiry: string) => void;
+  selectedLeg?: SelectedOptionLeg | null;
   onSelectLeg: (leg: SelectedOptionLeg) => void;
+  onClose?: () => void;
 }) {
   const [showAll, setShowAll] = useState(false);
+  const [showGreeks, setShowGreeks] = useState(false);
+  const [showOiBars, setShowOiBars] = useState(true);
+
+  const maxOi = useMemo(() => {
+    if (!chain) return 1;
+    let m = 1;
+    for (const r of chain.rows) {
+      if (r.ce && r.ce.openInterest > m) m = r.ce.openInterest;
+      if (r.pe && r.pe.openInterest > m) m = r.pe.openInterest;
+    }
+    return m;
+  }, [chain]);
 
   if (!chain) {
     return (
-      <section className="bg-surface border border-hairline rounded-lg p-4 h-[360px] flex items-center justify-center text-sm text-ink-secondary">
+      <section className="flex-1 bg-surface flex flex-col items-center justify-center p-6 text-xs text-ink-secondary">
         Loading option chain &amp; BSM Greeks...
       </section>
     );
   }
 
   const atmIdx = chain.rows.findIndex((r) => r.strike === chain.atmStrike);
-  const visibleRows = showAll || atmIdx < 0
-    ? chain.rows
-    : chain.rows.slice(Math.max(0, atmIdx - 6), Math.min(chain.rows.length, atmIdx + 7));
+  const visibleRows =
+    showAll || atmIdx < 0
+      ? chain.rows
+      : chain.rows.slice(Math.max(0, atmIdx - 7), Math.min(chain.rows.length, atmIdx + 8));
 
   const callWallSet = new Set(chain.topCallWalls.map((w) => w.strike));
   const putWallSet = new Set(chain.topPutWalls.map((w) => w.strike));
 
-  const renderTrigger = (
+  const renderSideCell = (
     strike: number,
     expiry: string,
     optionType: 'CE' | 'PE',
-    quote: OptionSideQuote | undefined
+    quote: OptionSideQuote | undefined,
+    align: 'left' | 'right'
   ) => {
-    if (!quote) return <span className="text-ink-muted">—</span>;
+    if (!quote) {
+      return <div className="text-ink-muted font-mono text-xs">—</div>;
+    }
+    const isSelected =
+      selectedLeg?.strike === strike &&
+      selectedLeg?.optionType === optionType &&
+      selectedLeg?.expiry === expiry;
+
     return (
-      <div className="group flex items-center justify-end gap-1.5 font-mono tabular-nums">
-        <div className="hidden group-hover:flex items-center gap-1">
+      <div
+        onClick={() =>
+          onSelectLeg({
+            underlying: chain.symbol,
+            expiry,
+            strike,
+            optionType,
+            side: 'BUY',
+            quote
+          })
+        }
+        className={`group relative cursor-pointer px-2 py-2 rounded transition-colors ${
+          isSelected
+            ? 'bg-cobalt/10 ring-1 ring-cobalt/30'
+            : 'hover:bg-elevated/80'
+        } ${align === 'left' ? 'text-left' : 'text-right'}`}
+      >
+        <div
+          className={`flex items-center gap-1.5 font-mono tabular-nums ${
+            align === 'right' ? 'justify-end' : 'justify-start'
+          }`}
+        >
+          <span className="text-[12px] font-medium text-ink-primary">
+            ₹{quote.lastPrice.toFixed(2)}
+          </span>
+        </div>
+
+        <div className="text-[10px] font-mono tabular-nums mt-0.5 text-ink-muted">
+          {showGreeks ? (
+            <span>
+              Δ{quote.greeks.delta.toFixed(2)} · IV {quote.impliedVolatility.toFixed(1)}%
+            </span>
+          ) : (
+            <span
+              className={
+                optionType === 'CE' && callWallSet.has(strike)
+                  ? 'text-bear-text font-medium'
+                  : optionType === 'PE' && putWallSet.has(strike)
+                    ? 'text-bull-text font-medium'
+                    : ''
+              }
+            >
+              OI {formatOi(quote.openInterest)} · IV {quote.impliedVolatility.toFixed(0)}%
+            </span>
+          )}
+        </div>
+
+        {/* Hover Quick Buy/Sell Chips */}
+        <div
+          className={`hidden group-hover:flex items-center gap-1 absolute top-1.5 ${
+            align === 'left' ? 'right-1.5' : 'left-1.5'
+          }`}
+        >
           <button
-            onClick={() =>
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
               onSelectLeg({
                 underlying: chain.symbol,
                 expiry,
@@ -61,14 +151,17 @@ export function OptionChain({
                 optionType,
                 side: 'BUY',
                 quote
-              })
-            }
-            className="px-1.5 py-0.5 rounded bg-bull text-white text-[10px] font-semibold"
+              });
+            }}
+            className="w-5 h-5 rounded bg-bull text-white text-[10px] font-semibold flex items-center justify-center"
+            title={`Buy ${strike} ${optionType}`}
           >
             B
           </button>
           <button
-            onClick={() =>
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
               onSelectLeg({
                 underlying: chain.symbol,
                 expiry,
@@ -76,115 +169,180 @@ export function OptionChain({
                 optionType,
                 side: 'SELL',
                 quote
-              })
-            }
-            className="px-1.5 py-0.5 rounded bg-bear text-white text-[10px] font-semibold"
+              });
+            }}
+            className="w-5 h-5 rounded bg-bear text-white text-[10px] font-semibold flex items-center justify-center"
+            title={`Sell ${strike} ${optionType}`}
           >
             S
           </button>
         </div>
-        <button
-          onClick={() =>
-            onSelectLeg({
-              underlying: chain.symbol,
-              expiry,
-              strike,
-              optionType,
-              side: 'BUY',
-              quote
-            })
-          }
-          className="text-ink-primary hover:text-cobalt font-medium"
-        >
-          {quote.lastPrice.toFixed(2)}
-        </button>
       </div>
     );
   };
 
   return (
-    <section className="bg-surface border border-hairline rounded-lg flex flex-col overflow-hidden h-[370px]">
-      <header className="px-4 py-2.5 border-b border-hairline flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-ink-secondary">
-            {chain.symbol} Chain
-          </h2>
-          <Badge>{chain.expiry}</Badge>
-          <span className="text-xs font-mono tabular-nums text-ink-secondary">
-            PCR <strong className="text-ink-primary">{chain.pcrOi.toFixed(2)}</strong>
-          </span>
-          <span className="text-xs font-mono tabular-nums text-ink-secondary">
-            MaxPain <strong className="text-amber-text">{chain.maxPain}</strong>
-          </span>
+    <section className="flex-1 flex flex-col min-h-0 bg-surface overflow-hidden">
+      {/* Drawer Header */}
+      <div className="h-10 px-3 border-b border-hairline flex items-center justify-between shrink-0">
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-ink-primary">
+          <GripVertical className="w-3.5 h-3.5 text-ink-muted" />
+          <span>Chain</span>
+        </div>
+        {onClose && (
+          <button
+            onClick={onClose}
+            className="p-1 rounded text-ink-muted hover:text-ink-primary hover:bg-elevated"
+            title="Collapse panel"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+
+      {/* Underlying & Feature Toggles (matches screenshot's NIFTY dropdown + OI/Greeks buttons) */}
+      <div className="px-3 py-2 border-b border-hairline flex items-center justify-between gap-2 shrink-0">
+        <div className="relative flex items-center gap-1">
+          <select
+            value={chainSymbol}
+            onChange={(e) => onSelectChainSymbol?.(e.target.value)}
+            className="appearance-none bg-transparent pr-5 py-0.5 text-xs font-semibold text-ink-primary cursor-pointer focus:outline-none"
+          >
+            <option value="NIFTY">NIFTY</option>
+            <option value="BANKNIFTY">BANKNIFTY</option>
+            <option value="FINNIFTY">FINNIFTY</option>
+          </select>
+          <ChevronDown className="w-3.5 h-3.5 text-ink-muted -ml-4 pointer-events-none" />
         </div>
 
-        <button
-          onClick={() => setShowAll((v) => !v)}
-          className="text-xs text-ink-secondary hover:text-ink-primary"
-        >
-          {showAll ? 'ATM ±6' : 'All Strikes'}
-        </button>
-      </header>
+        <div className="flex items-center gap-1.5">
+          <button
+            onClick={() => setShowOiBars((v) => !v)}
+            className={`px-2 py-1 rounded-full text-[11px] border transition-colors flex items-center gap-1 ${
+              showOiBars
+                ? 'bg-elevated border-hairline text-ink-primary font-medium'
+                : 'border-hairline text-ink-muted'
+            }`}
+            title="Toggle Call/Put OI strength bars"
+          >
+            <SlidersHorizontal className="w-3 h-3" />
+            OI
+          </button>
+          <button
+            onClick={() => setShowGreeks((v) => !v)}
+            className={`px-2 py-1 rounded-full text-[11px] border transition-colors flex items-center gap-1 ${
+              showGreeks
+                ? 'bg-cobalt/10 border-cobalt/30 text-cobalt font-medium'
+                : 'border-hairline text-ink-muted hover:text-ink-primary'
+            }`}
+            title="Toggle Option Delta & IV display"
+          >
+            <Sigma className="w-3 h-3" />
+            Greeks
+          </button>
+          <button
+            onClick={() => setShowAll((v) => !v)}
+            className="px-2 py-1 rounded-full text-[11px] border border-hairline text-ink-secondary hover:text-ink-primary"
+          >
+            {showAll ? 'ATM ±7' : 'All'}
+          </button>
+        </div>
+      </div>
 
-      <div className="flex-1 overflow-auto">
-        <table className="w-full text-xs border-collapse">
-          <thead className="sticky top-0 bg-surface border-b border-hairline text-[11px] text-ink-muted">
-            <tr>
-              <th className="py-2 px-2 text-right font-medium">CE OI</th>
-              <th className="py-2 px-2 text-right font-medium">IV</th>
-              <th className="py-2 px-2 text-right font-medium">CE LTP</th>
-              <th className="py-2 px-2 text-center font-medium bg-elevated/60">Strike</th>
-              <th className="py-2 px-2 text-right font-medium">PE LTP</th>
-              <th className="py-2 px-2 text-right font-medium">IV</th>
-              <th className="py-2 px-2 text-right font-medium">PE OI</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-hairline font-mono tabular-nums">
-            {visibleRows.map((row) => {
-              const isAtm = row.strike === chain.atmStrike;
-              const isMaxPain = row.strike === chain.maxPain;
-              return (
-                <tr
-                  key={row.strike}
-                  className={`hover:bg-elevated/50 transition-colors ${
-                    isAtm ? 'bg-cobalt/10' : ''
-                  }`}
-                >
-                  <td
-                    className={`py-2 px-2 text-right ${
-                      callWallSet.has(row.strike) ? 'text-bear-text font-medium' : 'text-ink-secondary'
-                    }`}
-                  >
-                    {row.ce ? formatOi(row.ce.openInterest) : '—'}
-                  </td>
-                  <td className="py-2 px-2 text-right text-ink-muted">
-                    {row.ce ? `${row.ce.impliedVolatility.toFixed(1)}` : '—'}
-                  </td>
-                  <td className="py-2 px-2 text-right">
-                    {renderTrigger(row.strike, row.expiry, 'CE', row.ce)}
-                  </td>
-                  <td className="py-2 px-2 text-center font-semibold bg-elevated/40 text-ink-primary">
-                    {row.strike}
-                    {isMaxPain && <span className="ml-1 text-[9px] text-amber-text">MP</span>}
-                  </td>
-                  <td className="py-2 px-2 text-right">
-                    {renderTrigger(row.strike, row.expiry, 'PE', row.pe)}
-                  </td>
-                  <td className="py-2 px-2 text-right text-ink-muted">
-                    {row.pe ? `${row.pe.impliedVolatility.toFixed(1)}` : '—'}
-                  </td>
-                  <td
-                    className={`py-2 px-2 text-right ${
-                      putWallSet.has(row.strike) ? 'text-bull-text font-medium' : 'text-ink-secondary'
-                    }`}
-                  >
-                    {row.pe ? formatOi(row.pe.openInterest) : '—'}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+      {/* Column Headers + Expiry Dropdown */}
+      <div className="grid grid-cols-3 items-center px-3 py-2 border-b border-hairline text-[11px] text-ink-muted shrink-0">
+        <div className="text-left font-medium">Call LTP</div>
+        <div className="flex justify-center">
+          <select
+            value={chain.expiry}
+            onChange={(e) => onSelectExpiry?.(e.target.value)}
+            className="bg-transparent text-ink-primary font-semibold text-[11px] cursor-pointer focus:outline-none"
+            title="Select expiry date"
+          >
+            {(chain.availableExpiries.length > 0 ? chain.availableExpiries : [chain.expiry]).map(
+              (exp) => (
+                <option key={exp} value={exp}>
+                  {formatExpiryLabel(exp)}
+                </option>
+              )
+            )}
+          </select>
+        </div>
+        <div className="text-right font-medium">Put LTP</div>
+      </div>
+
+      {/* Scrollable Option Strikes + Floating Spot Pill */}
+      <div className="flex-1 overflow-y-auto divide-y divide-hairline">
+        {visibleRows.map((row) => {
+          const isAtm = row.strike === chain.atmStrike;
+          const isMaxPain = row.strike === chain.maxPain;
+          const cePct = row.ce ? Math.min(100, (row.ce.openInterest / maxOi) * 100) : 0;
+          const pePct = row.pe ? Math.min(100, (row.pe.openInterest / maxOi) * 100) : 0;
+
+          return (
+            <div key={row.strike}>
+              <div
+                className={`grid grid-cols-3 items-center px-1.5 ${
+                  isAtm ? 'bg-elevated/50' : ''
+                }`}
+              >
+                {renderSideCell(row.strike, row.expiry, 'CE', row.ce, 'left')}
+
+                {/* Center Strike + Call/Put OI bar */}
+                <div className="flex flex-col items-center justify-center py-2 px-1">
+                  <div className="text-[12px] font-mono tabular-nums font-semibold text-ink-primary flex items-center gap-1">
+                    <span>{row.strike.toLocaleString('en-IN')}</span>
+                    {isMaxPain && (
+                      <span className="text-[9px] font-sans font-semibold text-amber-text">MP</span>
+                    )}
+                  </div>
+                  {showOiBars && (
+                    <div className="w-16 h-1 flex items-center justify-center gap-0.5 mt-1.5">
+                      <div className="flex-1 flex justify-end bg-elevated rounded-l overflow-hidden h-full">
+                        <div
+                          className="bg-bear h-full"
+                          style={{ width: `${Math.max(8, cePct)}%` }}
+                        />
+                      </div>
+                      <div className="flex-1 flex justify-start bg-elevated rounded-r overflow-hidden h-full">
+                        <div
+                          className="bg-bull h-full"
+                          style={{ width: `${Math.max(8, pePct)}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {renderSideCell(row.strike, row.expiry, 'PE', row.pe, 'right')}
+              </div>
+
+              {/* Signature Spot Pill Divider right below ATM Strike */}
+              {isAtm && (
+                <div className="relative h-0 flex items-center justify-center z-10">
+                  <div className="px-3 py-0.5 rounded-full bg-ink-primary text-surface text-[11px] font-mono tabular-nums font-medium shadow-sm flex items-center gap-2">
+                    <span>{chain.spotPrice.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                    <span className="opacity-60">|</span>
+                    <span>ATM {chain.atmStrike}</span>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Clean Footer Analytics Summary */}
+      <div className="px-3 py-2 border-t border-hairline bg-canvas/70 flex items-center justify-between text-[11px] font-mono tabular-nums text-ink-secondary shrink-0">
+        <span>
+          PCR <strong className="text-ink-primary">{chain.pcrOi.toFixed(2)}</strong>
+        </span>
+        <span>
+          MaxPain <strong className="text-amber-text">{chain.maxPain}</strong>
+        </span>
+        <span>
+          Straddle <strong className="text-ink-primary">₹{chain.atmStraddlePrice.toFixed(0)}</strong>
+        </span>
       </div>
     </section>
   );

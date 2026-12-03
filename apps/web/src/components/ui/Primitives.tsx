@@ -17,13 +17,13 @@ export function Button({
 }: ButtonProps) {
   const styles = {
     primary: 'bg-cobalt text-white hover:bg-cobalt/90 border border-cobalt',
-    secondary: 'bg-elevated text-ink-primary hover:bg-[#222833] border border-hairline',
+    secondary: 'bg-surface text-ink-primary hover:bg-elevated border border-hairline',
     ghost: 'bg-transparent text-ink-secondary hover:text-ink-primary hover:bg-elevated border border-transparent',
     bull: 'bg-bull text-white hover:bg-bull/90 border border-bull',
     bear: 'bg-bear text-white hover:bg-bear/90 border border-bear'
   }[variant];
 
-  const sz = size === 'sm' ? 'h-8 px-2.5 text-xs' : 'min-h-[40px] px-3.5 text-sm';
+  const sz = size === 'sm' ? 'h-8 px-2.5 text-xs' : 'min-h-[38px] px-3.5 text-sm';
 
   return (
     <button

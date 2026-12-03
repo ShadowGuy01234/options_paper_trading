@@ -1,5 +1,6 @@
 /** @type {import('tailwindcss').Config} */
 export default {
+  darkMode: 'class',
   content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
   theme: {
     extend: {
@@ -8,27 +9,27 @@ export default {
         mono: ['"JetBrains Mono"', 'ui-monospace', 'monospace']
       },
       colors: {
-        canvas: '#0B0D10',
-        surface: '#12151B',
-        elevated: '#191E26',
-        hairline: '#1E242E',
+        canvas: 'rgb(var(--bg-canvas) / <alpha-value>)',
+        surface: 'rgb(var(--bg-surface) / <alpha-value>)',
+        elevated: 'rgb(var(--bg-elevated) / <alpha-value>)',
+        hairline: 'rgb(var(--border-hairline) / <alpha-value>)',
         ink: {
-          primary: '#EAECEF',
-          secondary: '#949BA6',
-          muted: '#5F6773'
+          primary: 'rgb(var(--text-primary) / <alpha-value>)',
+          secondary: 'rgb(var(--text-secondary) / <alpha-value>)',
+          muted: 'rgb(var(--text-muted) / <alpha-value>)'
         },
-        cobalt: '#3B82F6',
+        cobalt: 'rgb(var(--accent-primary) / <alpha-value>)',
         bull: {
-          DEFAULT: '#16A34A',
-          text: '#22C55E'
+          DEFAULT: 'rgb(var(--color-bull) / <alpha-value>)',
+          text: 'rgb(var(--color-bull-text) / <alpha-value>)'
         },
         bear: {
-          DEFAULT: '#DC2626',
-          text: '#EF4444'
+          DEFAULT: 'rgb(var(--color-bear) / <alpha-value>)',
+          text: 'rgb(var(--color-bear-text) / <alpha-value>)'
         },
         amber: {
-          DEFAULT: '#D97706',
-          text: '#F59E0B'
+          DEFAULT: 'rgb(var(--color-amber) / <alpha-value>)',
+          text: 'rgb(var(--color-amber-text) / <alpha-value>)'
         }
       }
     }
