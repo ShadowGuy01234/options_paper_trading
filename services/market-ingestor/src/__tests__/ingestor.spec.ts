@@ -99,6 +99,31 @@ describe('@paper-trade/market-ingestor', () => {
     expect(replay.getStatus().currentSeq).toBe(1);
   });
 
+  it('streams replay snapshots by seq cursor from Postgres without bulk-loading JSONB into heap', async () => {
+    const replay = new ReplayDriver();
+    const query = vi
+      .fn()
+      .mockResolvedValueOnce({ rows: [{ session_date: '2026-12-02' }] })
+      .mockResolvedValueOnce({
+        rows: [
+          { seq: 1, recorded_at: '2026-12-02T03:45:00Z' },
+          { seq: 2, recorded_at: '2026-12-02T03:50:00Z' }
+        ]
+      })
+      .mockResolvedValueOnce({
+        rows: [
+          { seq: 1, recorded_at: '2026-12-02T03:45:00Z', payload_type: 'INDICES', symbol: 'ALL', payload: [] }
+        ]
+      });
+
+    await replay.loadFromDb({ query } as never);
+    expect(replay.getStatus().totalSeq).toBe(2);
+    const batch = await replay.nextStep();
+    expect(batch).toHaveLength(1);
+    expect(batch[0]?.mode).toBe('REPLAY');
+    expect(query).toHaveBeenCalledTimes(3);
+  });
+
   it('assembles Gift Nifty and macro assets gracefully even if external fetch fails', async () => {
     const poller = new MacroPoller();
     const mockNse = {

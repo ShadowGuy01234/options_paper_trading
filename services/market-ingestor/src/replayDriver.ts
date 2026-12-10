@@ -23,6 +23,11 @@ export class ReplayDriver {
   private rows: ReplayRow[] = [];
   private cursor = 0;
 
+  // Lightweight DB cursor state to avoid loading multi-hundred-MB JSONB sessions into RAM at boot
+  private dbPool: pg.Pool | null = null;
+  private seqIndex: Array<{ seq: number; recordedAt: string }> = [];
+  private seqCursor = 0;
+
   getStatus(): ReplayStatus {
     return { ...this.status };
   }
@@ -41,6 +46,13 @@ export class ReplayDriver {
 
   restart(): void {
     this.cursor = 0;
+    this.seqCursor = 0;
+    if (this.seqIndex.length > 0) {
+      const first = this.seqIndex[0]!;
+      this.status.currentSeq = first.seq;
+      this.status.currentTimestamp = first.recordedAt;
+      return;
+    }
     this.status.currentSeq = this.rows[0]?.seq ?? 0;
     this.status.currentTimestamp = this.rows[0]
       ? new Date(this.rows[0].recorded_at).toISOString()
@@ -48,6 +60,9 @@ export class ReplayDriver {
   }
 
   loadInMemory(sessionDate: string, rows: ReplayRow[]): void {
+    this.dbPool = null;
+    this.seqIndex = [];
+    this.seqCursor = 0;
     this.rows = rows;
     this.cursor = 0;
     this.status.sessionDate = sessionDate;
@@ -73,19 +88,31 @@ export class ReplayDriver {
       return;
     }
 
-    const snapRes = await pool.query<ReplayRow>(
-      `SELECT seq, recorded_at, payload_type, symbol, payload
+    const indexRes = await pool.query<{ seq: number; recorded_at: Date | string }>(
+      `SELECT DISTINCT ON (seq) seq, recorded_at
        FROM replay_snapshots
        WHERE session_date = $1::date
        ORDER BY seq ASC, id ASC`,
       [sessionDate]
     );
-    this.loadInMemory(sessionDate, snapRes.rows);
+
+    this.rows = [];
+    this.cursor = 0;
+    this.dbPool = pool;
+    this.seqCursor = 0;
+    this.seqIndex = indexRes.rows.map((r) => ({
+      seq: Number(r.seq),
+      recordedAt: new Date(r.recorded_at).toISOString()
+    }));
+
+    this.status.sessionDate = sessionDate;
+    this.status.totalSeq = this.seqIndex.length;
+    this.status.currentSeq = this.seqIndex[0]?.seq ?? 0;
+    this.status.currentTimestamp = this.seqIndex[0]?.recordedAt ?? null;
   }
 
   /**
-   * Emits all snapshots sharing the next `seq` number (e.g., INDICES + NIFTY CHAIN + BANKNIFTY CHAIN)
-   * as normalized TickEnvelopes for deterministic replay advancement.
+   * Synchronous in-memory batch step (preserved for unit testing).
    */
   step(): TickEnvelope[] {
     if (this.rows.length === 0) return [];
@@ -115,5 +142,44 @@ export class ReplayDriver {
     }
 
     return batch;
+  }
+
+  /**
+   * Streams the next replay `seq` batch either from in-memory rows or lazily from Postgres.
+   */
+  async nextStep(): Promise<TickEnvelope[]> {
+    if (this.rows.length > 0) {
+      return this.step();
+    }
+    if (!this.dbPool || !this.status.sessionDate || this.seqIndex.length === 0) {
+      return [];
+    }
+    if (this.seqCursor >= this.seqIndex.length) {
+      this.seqCursor = 0;
+    }
+    const entry = this.seqIndex[this.seqCursor]!;
+    this.seqCursor++;
+
+    const res = await this.dbPool.query<ReplayRow>(
+      `SELECT seq, recorded_at, payload_type, symbol, payload
+       FROM replay_snapshots
+       WHERE session_date = $1::date AND seq = $2
+       ORDER BY id ASC`,
+      [this.status.sessionDate, entry.seq]
+    );
+
+    const nowIso = new Date().toISOString();
+    this.status.currentSeq = entry.seq;
+    this.status.currentTimestamp = entry.recordedAt;
+
+    return res.rows.map((row) => ({
+      type: row.payload_type,
+      symbol: row.symbol,
+      mode: 'REPLAY' as const,
+      sourceTimestamp: new Date(row.recorded_at).toISOString(),
+      ingestedAt: nowIso,
+      isStale: false,
+      payload: row.payload
+    }));
   }
 }

@@ -112,7 +112,7 @@ async function main(): Promise<void> {
     if (action === 'PAUSE') replay.setPlaying(false);
     if (action === 'RESTART') replay.restart();
     if (action === 'STEP') {
-      const batch = replay.step();
+      const batch = await replay.nextStep();
       for (const env of batch) {
         await publishEnvelope(redis, env);
         metricsCount++;
@@ -159,7 +159,7 @@ async function main(): Promise<void> {
           if (status.totalSeq === 0) {
             await replay.loadFromDb(pool).catch(() => undefined);
           }
-          const batch = replay.step();
+          const batch = await replay.nextStep();
           for (const env of batch) {
             await publishEnvelope(redis, env);
             metricsCount++;
@@ -209,8 +209,8 @@ async function main(): Promise<void> {
           }
         }
 
-        // Persist live market session snapshots for future Replay
-        if (marketStatus.isCashMarketOpen && Date.now() - lastLiveRecordMs >= 3000) {
+        // Persist live market session snapshots for future Replay every 15s (trimmed strikes)
+        if (marketStatus.isCashMarketOpen && Date.now() - lastLiveRecordMs >= 15000) {
           lastLiveRecordMs = Date.now();
           const today = nowIso.slice(0, 10);
           const seq = liveSeq++;
@@ -221,11 +221,23 @@ async function main(): Promise<void> {
             [today, seq, nowIso, JSON.stringify(indices)]
           );
           for (const c of chainPayloads) {
+            const raw = c.data as {
+              expiryDates?: string[];
+              underlyingValue?: number;
+              rows?: Array<{ strikePrice: number }>;
+            };
+            const spotVal = raw.underlyingValue ?? 0;
+            const span = c.sym === 'BANKNIFTY' ? 2000 : 1000;
+            const trimmed = {
+              expiryDates: raw.expiryDates ?? [],
+              underlyingValue: spotVal,
+              rows: (raw.rows ?? []).filter((r) => spotVal <= 0 || Math.abs(r.strikePrice - spotVal) <= span)
+            };
             await pool.query(
               `INSERT INTO replay_snapshots (session_date, seq, recorded_at, payload_type, symbol, payload)
                VALUES ($1::date, $2, $3::timestamptz, 'CHAIN', $4, $5::jsonb)
                ON CONFLICT DO NOTHING`,
-              [today, seq, nowIso, c.sym, JSON.stringify(c.data)]
+              [today, seq, nowIso, c.sym, JSON.stringify(trimmed)]
             );
           }
         }
@@ -259,8 +271,9 @@ async function main(): Promise<void> {
     }
   };
 
-  await backfillLatestNse();
-  await runMacroLoop();
+  await app.listen({ port: PORT, host: '0.0.0.0' });
+  void backfillLatestNse();
+  void runMacroLoop();
   const macroTimer = setInterval(runMacroLoop, MACRO_POLL_INTERVAL_MS);
   tickTimer = setTimeout(runTickLoop, 200);
 
@@ -274,8 +287,6 @@ async function main(): Promise<void> {
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
-
-  await app.listen({ port: PORT, host: '0.0.0.0' });
 }
 
 main().catch((err) => {
