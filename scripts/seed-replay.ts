@@ -92,13 +92,17 @@ async function fetchNearestExpiries(symbol: string): Promise<string[]> {
 
 function buildChainForSpot(
   spot: number,
+  openSpot: number,
+  stepIdx: number,
   expiries: string[],
   nowMs: number,
   step: number
 ) {
   const expiry = expiries[0] ?? '08-Dec-2026';
   const atm = Math.round(spot / step) * step;
+  const openAtm = Math.round(openSpot / step) * step;
   const T = timeToExpiryYears(expiry, nowMs);
+  const progress = Math.min(1, stepIdx / 60);
   const rows = [];
 
   for (let offset = -12; offset <= 12; offset++) {
@@ -121,8 +125,30 @@ function buildChainForSpot(
 
     const callPrice = Math.max(0.5, roundToTick(ceBsm.theoreticalPrice));
     const putPrice = Math.max(0.5, roundToTick(peBsm.theoreticalPrice));
-    const callOiBase = Math.max(200_000, Math.round((14 - Math.abs(offset - 2)) * 350_000));
-    const putOiBase = Math.max(200_000, Math.round((14 - Math.abs(offset + 2)) * 360_000));
+
+    // Model intraday writer positioning relative to session open:
+    // Strikes between broken support and open switch from Put floor -> Call ceiling as spot drops!
+    const distFromOpen = strike - openAtm;
+    const initialCallOi = Math.max(250_000, Math.round((14 - Math.abs(distFromOpen / step - 2)) * 310_000));
+    const initialPutOi = Math.max(250_000, Math.round((14 - Math.abs(distFromOpen / step + 1)) * 330_000));
+
+    const brokenFloor = spot < strike - step * 0.4 && strike <= openAtm + step;
+    const brokenCeiling = spot > strike + step * 0.4 && strike >= openAtm - step;
+
+    const callChg = brokenFloor
+      ? Math.round(initialCallOi * (0.35 + progress * 0.85))
+      : brokenCeiling
+        ? -Math.round(initialCallOi * (0.18 + progress * 0.25))
+        : Math.round(initialCallOi * 0.08 * (1 + progress));
+
+    const putChg = brokenFloor
+      ? -Math.round(initialPutOi * (0.28 + progress * 0.35))
+      : brokenCeiling
+        ? Math.round(initialPutOi * (0.4 + progress * 0.85))
+        : Math.round(initialPutOi * 0.09 * (1 + progress));
+
+    const callOiNow = Math.max(100_000, initialCallOi + callChg);
+    const putOiNow = Math.max(100_000, initialPutOi + putChg);
 
     rows.push({
       strikePrice: strike,
@@ -131,18 +157,18 @@ function buildChainForSpot(
         lastPrice: callPrice,
         buyPrice1: Math.max(0.05, roundToTick(callPrice - 0.15)),
         askPrice: roundToTick(callPrice + 0.15),
-        openInterest: callOiBase,
-        changeinOpenInterest: Math.round(callOiBase * 0.08),
-        totalTradedVolume: callOiBase * 3,
+        openInterest: callOiNow,
+        changeinOpenInterest: callChg,
+        totalTradedVolume: callOiNow * 3,
         impliedVolatility: Number((skewIv * 100).toFixed(2))
       },
       PE: {
         lastPrice: putPrice,
         buyPrice1: Math.max(0.05, roundToTick(putPrice - 0.15)),
         askPrice: roundToTick(putPrice + 0.15),
-        openInterest: putOiBase,
-        changeinOpenInterest: Math.round(putOiBase * 0.09),
-        totalTradedVolume: putOiBase * 3,
+        openInterest: putOiNow,
+        changeinOpenInterest: putChg,
+        totalTradedVolume: putOiNow * 3,
         impliedVolatility: Number(((skewIv + 0.005) * 100).toFixed(2))
       }
     });
@@ -294,12 +320,12 @@ async function seed(): Promise<void> {
         [lastBarDate, seq, tsIso, JSON.stringify(indicesPayload)]
       );
 
-      for (const [sym, spot, expList, step] of [
-        ['NIFTY', bar.close, niftyExp, 50],
-        ['BANKNIFTY', bBar.close, bankExp, 100],
-        ['FINNIFTY', fBar.close, finExp, 50]
+      for (const [sym, spot, openSpot, expList, step] of [
+        ['NIFTY', bar.close, niftyPrevClose, niftyExp, 50],
+        ['BANKNIFTY', bBar.close, bankPrevClose, bankExp, 100],
+        ['FINNIFTY', fBar.close, finPrevClose, finExp, 50]
       ] as const) {
-        const chain = buildChainForSpot(spot, expList, recordedMs, step);
+        const chain = buildChainForSpot(spot, openSpot, i, expList, recordedMs, step);
         await pool.query(
           `INSERT INTO replay_snapshots (session_date, seq, recorded_at, payload_type, symbol, payload)
            VALUES ($1::date, $2, $3::timestamptz, 'CHAIN', $4, $5::jsonb)`,

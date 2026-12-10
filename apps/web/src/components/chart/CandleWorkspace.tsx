@@ -18,6 +18,8 @@ import {
   type Candle,
   type IndexQuote,
   type IndicatorSnapshot,
+  type OiShiftSignal,
+  type OptionChainAnalytics,
   type Timeframe
 } from '@paper-trade/shared';
 import {
@@ -40,6 +42,8 @@ import {
   Trash2,
   TrendingUp,
   Unlock,
+  X,
+  Zap,
   ZoomIn,
   ZoomOut
 } from 'lucide-react';
@@ -135,6 +139,63 @@ function formatPriceNum(v: number): string {
   return v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
+function formatOiCompact(v: number): string {
+  const sign = v > 0 ? '+' : v < 0 ? '-' : '';
+  const abs = Math.abs(v);
+  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(0)}k`;
+  return `${sign}${Math.round(abs)}`;
+}
+
+function oiShiftTag(sig: OiShiftSignal): string {
+  switch (sig.kind) {
+    case 'FLOOR_TO_CEILING':
+      return `F→C ${sig.strike}`;
+    case 'CEILING_TO_FLOOR':
+      return `C→F ${sig.strike}`;
+    case 'PUT_UNWINDING':
+      return `PE↓ ${sig.strike}`;
+    case 'CALL_SHORT_COVERING':
+      return `CE↓ ${sig.strike}`;
+    case 'HEAVY_CALL_BUILDUP':
+      return `CE+ ${sig.strike}`;
+    case 'HEAVY_PUT_BUILDUP':
+      return `PE+ ${sig.strike}`;
+  }
+}
+
+function oiShiftTitle(kind: OiShiftSignal['kind']): string {
+  switch (kind) {
+    case 'FLOOR_TO_CEILING':
+      return 'Floor → Ceiling Flip';
+    case 'CEILING_TO_FLOOR':
+      return 'Ceiling → Floor Flip';
+    case 'PUT_UNWINDING':
+      return 'Put Support Unwinding';
+    case 'CALL_SHORT_COVERING':
+      return 'Call Resistance Covering';
+    case 'HEAVY_CALL_BUILDUP':
+      return 'Heavy Call Writing';
+    case 'HEAVY_PUT_BUILDUP':
+      return 'Heavy Put Writing';
+  }
+}
+
+function snapTsToCandle(targetTs: number, bars: Candle[]): number | null {
+  if (bars.length === 0) return null;
+  if (targetTs < bars[0]!.ts) return null;
+  let match = bars[0]!.ts;
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i]!;
+    if (b.ts <= targetTs) {
+      match = b.ts;
+    } else {
+      break;
+    }
+  }
+  return match;
+}
+
 function themeColors(theme: ChartTheme) {
   if (theme === 'dark') {
     return {
@@ -176,10 +237,13 @@ export function CandleWorkspace({
   candles,
   indicators,
   patternMarkers,
+  oiShifts = [],
+  chain,
   activeBreakeven,
   theme = 'light',
   rightPanelOpen = true,
   onToggleRightPanel,
+  onInspectChain,
   onOpenPatternStudio,
   onAskRange
 }: {
@@ -192,10 +256,13 @@ export function CandleWorkspace({
   candles: Candle[];
   indicators: IndicatorSnapshot[];
   patternMarkers: ChartPatternMarker[];
+  oiShifts?: OiShiftSignal[];
+  chain?: OptionChainAnalytics | null;
   activeBreakeven: BreakevenResult | null;
   theme?: ChartTheme;
   rightPanelOpen?: boolean;
   onToggleRightPanel?: () => void;
+  onInspectChain?: () => void;
   onOpenPatternStudio: () => void;
   onAskRange: (fromTs: number, toTs: number, question: string) => Promise<void>;
 }) {
@@ -209,6 +276,7 @@ export function CandleWorkspace({
   const bbUpperRef = useRef<ISeriesApi<'Line'> | null>(null);
   const bbLowerRef = useRef<ISeriesApi<'Line'> | null>(null);
   const beLinesRef = useRef<IPriceLine[]>([]);
+  const oiLinesRef = useRef<IPriceLine[]>([]);
   const userHLineRefs = useRef<IPriceLine[]>([]);
 
   const loadedSeriesKeyRef = useRef<string>('');
@@ -229,6 +297,9 @@ export function CandleWorkspace({
   const [showVwap, setShowVwap] = useState(false);
   const [showBb, setShowBb] = useState(false);
   const [showVol, setShowVol] = useState(true);
+  const [showOiShifts, setShowOiShifts] = useState(true);
+  const [showOiWalls, setShowOiWalls] = useState(false);
+  const [dismissedShiftId, setDismissedShiftId] = useState<string | null>(null);
   const [showOverlays, setShowOverlays] = useState(true);
 
   const [activeTool, setActiveTool] = useState<DrawingTool>('CURSOR');
@@ -921,7 +992,7 @@ export function CandleWorkspace({
     }
   }, [indicators, showEma, showVwap, showBb, showOverlays]);
 
-  // Pattern markers + range pins
+  // Pattern markers + movement-triggered OI shift markers + range pins
   useEffect(() => {
     const cs = candleSeriesRef.current;
     if (!cs) return;
@@ -931,10 +1002,12 @@ export function CandleWorkspace({
     }
 
     const p = themeColors(theme);
-    const byTs = new Map<number, SeriesMarker<Time>>();
+    const markers: SeriesMarker<Time>[] = [];
+    const seenPatternTs = new Set<number>();
     for (const m of patternMarkers) {
-      if (byTs.has(m.ts)) continue;
-      byTs.set(m.ts, {
+      if (seenPatternTs.has(m.ts)) continue;
+      seenPatternTs.add(m.ts);
+      markers.push({
         time: m.ts as UTCTimestamp,
         position: m.direction === 'BEARISH' ? 'aboveBar' : 'belowBar',
         color:
@@ -944,8 +1017,32 @@ export function CandleWorkspace({
       });
     }
 
+    if (showOiShifts && oiShifts.length > 0 && candles.length > 0) {
+      const seenOiKey = new Set<string>();
+      for (const sig of oiShifts) {
+        const barTs = snapTsToCandle(sig.ts, candles);
+        if (barTs === null) continue;
+        const dedupKey = `${barTs}:${sig.kind}:${sig.strike}`;
+        if (seenOiKey.has(dedupKey)) continue;
+        seenOiKey.add(dedupKey);
+        const isBear = sig.direction === 'BEARISH';
+        markers.push({
+          time: barTs as UTCTimestamp,
+          position: isBear ? 'aboveBar' : 'belowBar',
+          color:
+            sig.kind === 'PUT_UNWINDING'
+              ? '#D97706'
+              : isBear
+                ? p.down
+                : p.up,
+          shape: isBear ? 'arrowDown' : 'arrowUp',
+          text: oiShiftTag(sig)
+        });
+      }
+    }
+
     if (rangeStart !== null) {
-      byTs.set(rangeStart - 0.1, {
+      markers.push({
         time: rangeStart as UTCTimestamp,
         position: 'aboveBar',
         color: '#2563EB',
@@ -954,7 +1051,7 @@ export function CandleWorkspace({
       });
     }
     if (rangeEnd !== null) {
-      byTs.set(rangeEnd + 0.1, {
+      markers.push({
         time: rangeEnd as UTCTimestamp,
         position: 'aboveBar',
         color: '#2563EB',
@@ -963,8 +1060,80 @@ export function CandleWorkspace({
       });
     }
 
-    cs.setMarkers(Array.from(byTs.values()).sort((a, b) => Number(a.time) - Number(b.time)));
-  }, [patternMarkers, rangeStart, rangeEnd, showOverlays, theme]);
+    cs.setMarkers(markers.sort((a, b) => Number(a.time) - Number(b.time)));
+  }, [patternMarkers, oiShifts, candles, showOiShifts, rangeStart, rangeEnd, showOverlays, theme]);
+
+  // Dynamic OI Reversal Levels & Wall Lines (renders ONLY on detected movement or when OI Walls enabled)
+  useEffect(() => {
+    const cs = candleSeriesRef.current;
+    if (!cs) return;
+    for (const pl of oiLinesRef.current) cs.removePriceLine(pl);
+    oiLinesRef.current = [];
+    if (!showOverlays) return;
+
+    const p = themeColors(theme);
+    const plottedStrikes = new Set<number>();
+
+    if (showOiShifts && oiShifts.length > 0) {
+      const keyShifts = oiShifts
+        .filter(
+          (s) =>
+            s.kind === 'FLOOR_TO_CEILING' ||
+            s.kind === 'CEILING_TO_FLOOR' ||
+            s.kind === 'PUT_UNWINDING' ||
+            s.kind === 'CALL_SHORT_COVERING'
+        )
+        .slice(-4)
+        .reverse();
+
+      for (const sig of keyShifts) {
+        if (plottedStrikes.has(sig.strike) || plottedStrikes.size >= 2) continue;
+        plottedStrikes.add(sig.strike);
+        const isFlipBear = sig.kind === 'FLOOR_TO_CEILING';
+        const isFlipBull = sig.kind === 'CEILING_TO_FLOOR' || sig.kind === 'CALL_SHORT_COVERING';
+        const color = isFlipBear ? p.down : isFlipBull ? p.up : '#D97706';
+        oiLinesRef.current.push(
+          cs.createPriceLine({
+            price: sig.strike,
+            color,
+            lineWidth: sig.severity === 'HIGH' ? 2 : 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: oiShiftTag(sig)
+          })
+        );
+      }
+    }
+
+    if (showOiWalls && chain) {
+      const topCall = chain.topCallWalls[0];
+      const topPut = chain.topPutWalls[0];
+      if (topCall && !plottedStrikes.has(topCall.strike)) {
+        oiLinesRef.current.push(
+          cs.createPriceLine({
+            price: topCall.strike,
+            color: p.down,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: true,
+            title: `Call Wall (${formatOiCompact(topCall.oi).replace('+', '')})`
+          })
+        );
+      }
+      if (topPut && !plottedStrikes.has(topPut.strike)) {
+        oiLinesRef.current.push(
+          cs.createPriceLine({
+            price: topPut.strike,
+            color: p.up,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: true,
+            title: `Put Wall (${formatOiCompact(topPut.oi).replace('+', '')})`
+          })
+        );
+      }
+    }
+  }, [oiShifts, chain, showOiShifts, showOiWalls, showOverlays, theme]);
 
   // BSM Breakeven price lines
   useEffect(() => {
@@ -1192,8 +1361,18 @@ export function CandleWorkspace({
               <span>Indicators</span>
             </button>
             {indMenuOpen && (
-              <div className="absolute left-0 top-8 z-30 w-52 bg-surface border border-hairline rounded-md p-2 space-y-1 text-xs shadow-sm">
+              <div className="absolute left-0 top-8 z-30 w-60 bg-surface border border-hairline rounded-md p-2 space-y-1 text-xs shadow-sm">
                 {[
+                  {
+                    label: 'OI Shift / Flip (Reversal)',
+                    checked: showOiShifts,
+                    toggle: () => setShowOiShifts((v) => !v)
+                  },
+                  {
+                    label: 'OI Floor & Ceiling Walls',
+                    checked: showOiWalls,
+                    toggle: () => setShowOiWalls((v) => !v)
+                  },
                   { label: 'EMA 9 & 21', checked: showEma, toggle: () => setShowEma((v) => !v) },
                   { label: 'Session VWAP', checked: showVwap, toggle: () => setShowVwap((v) => !v) },
                   { label: 'Bollinger Bands', checked: showBb, toggle: () => setShowBb((v) => !v) },
@@ -1567,6 +1746,70 @@ export function CandleWorkspace({
               </g>
             )}
           </svg>
+
+          {/* Auto-Surfacing OI Movement / Floor-Ceiling Reversal Banner (appears ONLY when detected) */}
+          {showOverlays &&
+            showOiShifts &&
+            oiShifts.length > 0 &&
+            (() => {
+              const latest = oiShifts[oiShifts.length - 1]!;
+              if (latest.id === dismissedShiftId) return null;
+              const isBear = latest.direction === 'BEARISH';
+              return (
+                <div
+                  className={`absolute top-2 right-24 z-10 max-w-sm bg-surface/95 border rounded-md px-3 py-2 shadow-sm flex items-start gap-2.5 text-xs ${
+                    isBear ? 'border-bear/40' : 'border-bull/40'
+                  }`}
+                >
+                  <Zap
+                    className={`w-3.5 h-3.5 mt-0.5 shrink-0 ${
+                      isBear ? 'text-bear-text' : 'text-bull-text'
+                    }`}
+                  />
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`font-semibold ${
+                          isBear ? 'text-bear-text' : 'text-bull-text'
+                        }`}
+                      >
+                        {oiShiftTitle(latest.kind)} @ {latest.strike.toLocaleString('en-IN')}
+                      </span>
+                      <span className="text-[10px] font-mono text-ink-muted">
+                        {IST_TIME.format(new Date(latest.ts * 1000))} IST
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono tabular-nums text-ink-secondary">
+                      CE {formatOiCompact(latest.ceOiDelta)} · PE {formatOiCompact(latest.peOiDelta)}
+                      {oiShifts.length > 1 ? ` · ${oiShifts.length} shifts` : ''}
+                    </div>
+                    <div className="flex items-center gap-3 pt-0.5 text-[11px]">
+                      {onInspectChain && (
+                        <button
+                          onClick={onInspectChain}
+                          className="text-cobalt font-medium hover:underline"
+                        >
+                          Inspect Chain
+                        </button>
+                      )}
+                      <button
+                        onClick={() => setShowOiWalls(true)}
+                        className="text-ink-secondary hover:text-ink-primary"
+                      >
+                        Show OI Walls
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => setDismissedShiftId(latest.id)}
+                    className="p-0.5 text-ink-muted hover:text-ink-primary"
+                    title="Dismiss alert until next OI shift"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              );
+            })()}
 
           {/* Subtle Floating Position Status Pill when Holding or Scrolled Back */}
           {(holdPosition || scrolledAway) && (

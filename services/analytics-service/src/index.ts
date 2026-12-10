@@ -21,6 +21,7 @@ import { z } from 'zod';
 import { CandleAggregator } from './candleAggregator.js';
 import { computeIndicators } from './indicators.js';
 import { analyzeOptionChain, type RawOptionChainInput } from './optionAnalytics.js';
+import { OiMovementTracker } from './oiTracker.js';
 import { detectPatternsForCandle } from './patternEngine.js';
 
 const PORT = Number(process.env.PORT ?? 4002);
@@ -76,6 +77,7 @@ async function main(): Promise<void> {
   const replayAggregator = new CandleAggregator();
   const liveAggregator = new CandleAggregator();
   const latestChains = new Map<string, OptionChainAnalytics>();
+  const oiTracker = new OiMovementTracker();
   let activeMode: 'LIVE' | 'REPLAY' | 'CLOSED' = 'REPLAY';
   let patternConfigs = await loadPatternConfigs(pool).catch(() => [] as PatternConfig[]);
   let processedTicks = 0;
@@ -287,6 +289,7 @@ async function main(): Promise<void> {
       }
     } else if (envelope.type === 'CHAIN') {
       const raw = envelope.payload as RawOptionChainInput;
+      const tsSec = Math.floor(Date.parse(envelope.sourceTimestamp) / 1000) || Math.floor(Date.now() / 1000);
       const analytics = analyzeOptionChain({
         symbol: envelope.symbol,
         raw,
@@ -295,13 +298,21 @@ async function main(): Promise<void> {
         rate: RISK_FREE_RATE,
         isStale: envelope.isStale
       });
+      const newShifts = oiTracker.evaluate(analytics, tsSec);
+      const allShifts = oiTracker.getSignals(analytics.symbol);
+      analytics.recentOiShifts = allShifts.slice(-15);
+
       latestChains.set(analytics.symbol, analytics);
       const serialized = JSON.stringify(analytics);
       if (analytics.expiry) {
         await redis.set(REDIS_KEYS.cacheChain(analytics.symbol, analytics.expiry), serialized, 'EX', 120);
       }
       await redis.set(REDIS_KEYS.cacheChain(analytics.symbol, 'latest'), serialized, 'EX', 120);
+      await redis.set(REDIS_KEYS.cacheOiShifts(analytics.symbol), JSON.stringify(allShifts), 'EX', 600);
       await redis.publish(REDIS_KEYS.PUBSUB_CHAIN, serialized);
+      for (const sig of newShifts) {
+        await redis.publish(REDIS_KEYS.PUBSUB_OI_SHIFTS, JSON.stringify(sig));
+      }
     }
   };
 
@@ -427,6 +438,13 @@ async function main(): Promise<void> {
       return reply.status(404).send({ error: `No option chain data yet for ${upper}` });
     }
   );
+
+  app.get<{ Params: { symbol: string } }>('/oi-shifts/:symbol', async (req) => {
+    const upper = req.params.symbol.toUpperCase();
+    const cached = await redis.get(REDIS_KEYS.cacheOiShifts(upper));
+    if (cached) return JSON.parse(cached);
+    return oiTracker.getSignals(upper);
+  });
 
   app.post('/analytics/breakeven', async (req, reply) => {
     const parsed = BreakevenRequestSchema.safeParse(req.body);

@@ -80,8 +80,15 @@ export async function generateMarketBriefing(
   ctx: MarketContextBundle
 ): Promise<LlmResponse> {
   const { bias, reasons } = deriveQuantBias(ctx);
+  const oiShiftNote =
+    ctx.chain?.recentOiShifts && ctx.chain.recentOiShifts.length > 0
+      ? ` | Recent OI Shifts: ${ctx.chain.recentOiShifts
+          .slice(-3)
+          .map((s) => `${s.strike} ${s.kind} (${s.direction})`)
+          .join(', ')}`
+      : '';
   const chainSummary = ctx.chain
-    ? `Spot ${ctx.chain.spotPrice}, ATM ${ctx.chain.atmStrike} (Straddle ₹${ctx.chain.atmStraddlePrice}), PCR(OI) ${ctx.chain.pcrOi}, Max Pain ${ctx.chain.maxPain}, Call Walls ${ctx.chain.topCallWalls.map((w) => w.strike).join('/')}, Put Walls ${ctx.chain.topPutWalls.map((w) => w.strike).join('/')}, IV Skew ${ctx.chain.ivSkew}%`
+    ? `Spot ${ctx.chain.spotPrice}, ATM ${ctx.chain.atmStrike} (Straddle ₹${ctx.chain.atmStraddlePrice}), PCR(OI) ${ctx.chain.pcrOi}, Max Pain ${ctx.chain.maxPain}, Call Walls ${ctx.chain.topCallWalls.map((w) => w.strike).join('/')}, Put Walls ${ctx.chain.topPutWalls.map((w) => w.strike).join('/')}, IV Skew ${ctx.chain.ivSkew}%${oiShiftNote}`
     : `Spot ${ctx.spot}, Option chain pending`;
 
   const userPrompt = `Provide a crisp pre-trade briefing for ${ctx.symbol}:

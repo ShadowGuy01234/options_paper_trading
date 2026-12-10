@@ -3,6 +3,7 @@ import type { Candle, PatternConfig } from '@paper-trade/shared';
 import { CandleAggregator } from '../candleAggregator.js';
 import { computeIndicators } from '../indicators.js';
 import { analyzeOptionChain } from '../optionAnalytics.js';
+import { OiMovementTracker } from '../oiTracker.js';
 import { detectPatternsForCandle } from '../patternEngine.js';
 
 function makeSeries(count: number, startTs = 1796100000): Candle[] {
@@ -168,5 +169,50 @@ describe('@paper-trade/analytics-service', () => {
         indicators: computeIndicators(flatSeries)
       })
     ).toHaveLength(0);
+  });
+
+  it('triggers Floor->Ceiling reversal signal only on meaningful OI shift and stays silent when flat', () => {
+    const tracker = new OiMovementTracker();
+    const makeChain = (tsIso: string, spot: number, strikes: Array<{ k: number; ce: number; pe: number; ceChg?: number; peChg?: number }>) =>
+      analyzeOptionChain({
+        symbol: 'NIFTY',
+        mode: 'REPLAY',
+        sourceTimestamp: tsIso,
+        raw: {
+          expiryDates: ['08-Dec-2026'],
+          underlyingValue: spot,
+          rows: strikes.map((s) => ({
+            strikePrice: s.k,
+            expiryDate: '08-Dec-2026',
+            CE: { lastPrice: 120, openInterest: s.ce, changeinOpenInterest: s.ceChg ?? 0, impliedVolatility: 14 },
+            PE: { lastPrice: 110, openInterest: s.pe, changeinOpenInterest: s.peChg ?? 0, impliedVolatility: 14.5 }
+          }))
+        }
+      });
+
+    // Baseline: 25800 has strong Put floor (3.2M PE vs 1.4M CE)
+    const c1 = makeChain('2026-12-02T04:00:00.000Z', 25820, [
+      { k: 25750, ce: 900_000, pe: 2_600_000 },
+      { k: 25800, ce: 1_400_000, pe: 3_200_000 },
+      { k: 25850, ce: 2_500_000, pe: 1_200_000 }
+    ]);
+    expect(tracker.evaluate(c1)).toHaveLength(0);
+
+    // Quiet snapshot (no material movement) -> indicator must remain silent
+    const cQuiet = makeChain('2026-12-02T04:03:00.000Z', 25818, [
+      { k: 25750, ce: 905_000, pe: 2_605_000 },
+      { k: 25800, ce: 1_410_000, pe: 3_190_000 },
+      { k: 25850, ce: 2_510_000, pe: 1_195_000 }
+    ]);
+    expect(tracker.evaluate(cQuiet)).toHaveLength(0);
+
+    // Sharp breakdown: 25800 Put writers unwind heavily while Call writers flood in -> Floor->Ceiling!
+    const cFlip = makeChain('2026-12-02T04:05:00.000Z', 25775, [
+      { k: 25750, ce: 1_100_000, pe: 2_550_000 },
+      { k: 25800, ce: 3_100_000, pe: 2_100_000, ceChg: 1_700_000, peChg: -1_100_000 },
+      { k: 25850, ce: 2_600_000, pe: 1_150_000 }
+    ]);
+    const signals = tracker.evaluate(cFlip);
+    expect(signals.some((s) => s.strike === 25800 && s.kind === 'FLOOR_TO_CEILING' && s.direction === 'BEARISH')).toBe(true);
   });
 });

@@ -7,6 +7,7 @@ import {
   REDIS_KEYS,
   RiskCheckSchema,
   type Account,
+  type OiShiftSignal,
   type PatternHit,
   type TradingMode
 } from '@paper-trade/shared';
@@ -49,7 +50,11 @@ async function main(): Promise<void> {
     createdAt: string;
   }> = [];
 
-  await subRedis.subscribe(REDIS_KEYS.PUBSUB_PATTERNS, REDIS_KEYS.PUBSUB_ORDERS);
+  await subRedis.subscribe(
+    REDIS_KEYS.PUBSUB_PATTERNS,
+    REDIS_KEYS.PUBSUB_ORDERS,
+    REDIS_KEYS.PUBSUB_OI_SHIFTS
+  );
   subRedis.on('message', async (channel, raw) => {
     try {
       if (channel === REDIS_KEYS.PUBSUB_PATTERNS) {
@@ -79,6 +84,29 @@ async function main(): Promise<void> {
         recentAlerts.unshift(alertPayload);
         if (recentAlerts.length > 50) recentAlerts.pop();
         await redis.publish(REDIS_KEYS.PUBSUB_AI_ALERTS, JSON.stringify(alertPayload));
+      } else if (channel === REDIS_KEYS.PUBSUB_OI_SHIFTS) {
+        const sig = JSON.parse(raw) as OiShiftSignal;
+        if (
+          sig.kind === 'FLOOR_TO_CEILING' ||
+          sig.kind === 'CEILING_TO_FLOOR' ||
+          sig.kind === 'PUT_UNWINDING' ||
+          sig.kind === 'CALL_SHORT_COVERING'
+        ) {
+          const alertPayload = {
+            id: sig.id,
+            symbol: sig.indexSymbol,
+            timeframe: 'OI',
+            patternName: sig.kind.replace(/_/g, ' '),
+            direction: sig.direction,
+            candleTs: sig.ts,
+            summary: sig.summary,
+            providerUsed: 'oi-tracker',
+            createdAt: new Date().toISOString()
+          };
+          recentAlerts.unshift(alertPayload);
+          if (recentAlerts.length > 50) recentAlerts.pop();
+          await redis.publish(REDIS_KEYS.PUBSUB_AI_ALERTS, JSON.stringify(alertPayload));
+        }
       } else if (channel === REDIS_KEYS.PUBSUB_ORDERS) {
         const evt = JSON.parse(raw) as {
           eventType?: string;

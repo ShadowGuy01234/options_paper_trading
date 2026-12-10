@@ -6,6 +6,7 @@ import type {
   IndexQuote,
   IndicatorSnapshot,
   MacroSnapshot,
+  OiShiftSignal,
   OptionChainAnalytics,
   Order,
   PatternConfig,
@@ -71,6 +72,7 @@ export default function App() {
   const [candles, setCandles] = useState<Candle[]>([]);
   const [indicators, setIndicators] = useState<IndicatorSnapshot[]>([]);
   const [patternMarkers, setPatternMarkers] = useState<ChartPatternMarker[]>([]);
+  const [oiShifts, setOiShifts] = useState<OiShiftSignal[]>([]);
   const [chain, setChain] = useState<OptionChainAnalytics | null>(null);
   const [selectedLeg, setSelectedLeg] = useState<SelectedOptionLeg | null>(null);
   const [activeBreakeven, setActiveBreakeven] = useState<BreakevenResult | null>(null);
@@ -118,11 +120,12 @@ export default function App() {
   }, []);
 
   const bootstrap = useCallback(async () => {
-    const [rStatus, idxRes, macroRes, chRes, pats, hits, alts] = await Promise.all([
+    const [rStatus, idxRes, macroRes, chRes, shiftsRes, pats, hits, alts] = await Promise.all([
       api.getReplayStatus().catch(() => null),
       api.getIndices().catch(() => ({ payload: [] })),
       api.getMacro().catch(() => ({ payload: undefined })),
       api.getOptionChain(chainSymbol, selectedExpiry).catch(() => null),
+      api.getOiShifts(chainSymbol).catch(() => [] as OiShiftSignal[]),
       api.getPatterns().catch(() => []),
       api.getPatternHits(activeSymbol, timeframe).catch(() => []),
       api.getAiAlerts().catch(() => [])
@@ -139,6 +142,8 @@ export default function App() {
       setIndicators(cRes.indicators);
     }
     if (chRes) setChain(chRes);
+    const initialShifts = shiftsRes.length > 0 ? shiftsRes : (chRes?.recentOiShifts ?? []);
+    setOiShifts(initialShifts);
     setPatterns(pats);
     setPatternMarkers(
       hits.map((h) => ({ ts: h.candle_ts, name: h.pattern_name, direction: h.direction }))
@@ -164,6 +169,16 @@ export default function App() {
           const ch = frame.data as OptionChainAnalytics;
           if (ch.symbol === chainSymbol && (!selectedExpiry || ch.expiry === selectedExpiry)) {
             setChain(ch);
+            if (ch.recentOiShifts && ch.recentOiShifts.length > 0) {
+              setOiShifts(ch.recentOiShifts);
+            }
+          }
+        } else if (frame.type === 'oi_shifts') {
+          const sig = frame.data as OiShiftSignal;
+          if (sig.symbol === chainSymbol) {
+            setOiShifts((prev) =>
+              prev.some((x) => x.id === sig.id) ? prev : [...prev.slice(-39), sig]
+            );
           }
         } else if (frame.type === 'candles') {
           const upd = frame.data as {
@@ -196,14 +211,16 @@ export default function App() {
           const al = frame.data as AiAlertItem;
           setAlerts((prev) => [al, ...prev].slice(0, 50));
           setUnreadAlerts((n) => n + 1);
-          setPatternMarkers((prev) => [
-            ...prev,
-            {
-              ts: al.candleTs,
-              name: al.patternName,
-              direction: al.direction as ChartPatternMarker['direction']
-            }
-          ]);
+          if (al.timeframe !== 'OI') {
+            setPatternMarkers((prev) => [
+              ...prev,
+              {
+                ts: al.candleTs,
+                name: al.patternName,
+                direction: al.direction as ChartPatternMarker['direction']
+              }
+            ]);
+          }
         } else if (frame.type === 'orders') {
           void loadTradingState(mode);
         }
@@ -316,6 +333,9 @@ export default function App() {
       onReplayControl={async (body) => {
         const next = await api.controlReplay(body);
         setReplayStatus(next);
+        if (body.action === 'RESTART') {
+          setOiShifts([]);
+        }
         const cRes = await api.getCandles(activeSymbol, timeframe, 400, next.mode).catch(() => null);
         if (cRes) {
           setCandles(cRes.candles);
@@ -352,10 +372,16 @@ export default function App() {
         candles={candles}
         indicators={indicators}
         patternMarkers={patternMarkers}
+        oiShifts={oiShifts}
+        chain={chain}
         activeBreakeven={activeBreakeven}
         theme={theme}
         rightPanelOpen={rightPanelOpen}
         onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
+        onInspectChain={() => {
+          setRightTab('CHAIN');
+          setRightPanelOpen(true);
+        }}
         onOpenPatternStudio={() => setPatternModalOpen(true)}
         onAskRange={async (fromTs, toTs, question) => {
           const res = await api.analyzeRange({
@@ -407,6 +433,7 @@ export default function App() {
         indices={indices}
         macro={macro}
         chain={chain}
+        oiShifts={oiShifts}
         selectedLeg={selectedLeg}
         onSelectLeg={setSelectedLeg}
         onDismissLeg={() => setSelectedLeg(null)}

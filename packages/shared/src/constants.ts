@@ -9,6 +9,7 @@ export const REDIS_KEYS = {
   PUBSUB_MACRO: 'pubsub:macro',
   PUBSUB_INDICES: 'pubsub:indices',
   PUBSUB_CHAIN: 'pubsub:chain',
+  PUBSUB_OI_SHIFTS: 'pubsub:oi_shifts',
 
   CACHE_INDICES: 'cache:indices',
   CACHE_MACRO: 'cache:macro',
@@ -17,6 +18,7 @@ export const REDIS_KEYS = {
   cacheQuote: (symbol: string): string => `cache:quote:${symbol.toUpperCase()}`,
   cacheChain: (symbol: string, expiry: string): string =>
     `cache:chain:${symbol.toUpperCase()}:${expiry}`,
+  cacheOiShifts: (symbol: string): string => `cache:oi_shifts:${symbol.toUpperCase()}`,
   cacheCandles: (symbol: string, tf: string, mode?: 'LIVE' | 'REPLAY'): string =>
     `cache:candles:${symbol.toUpperCase()}:${tf}${mode ? `:${mode}` : ''}`,
   cachePatterns: (symbol: string, tf: string): string =>

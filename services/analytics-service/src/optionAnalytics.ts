@@ -55,6 +55,8 @@ export function analyzeOptionChain(params: {
 
   let totalCeOi = 0;
   let totalPeOi = 0;
+  let netCeChgOi = 0;
+  let netPeChgOi = 0;
   let totalCeVol = 0;
   let totalPeVol = 0;
 
@@ -99,13 +101,16 @@ export function analyzeOptionChain(params: {
         });
 
         const oi = Number(legRaw.openInterest ?? 0);
+        const chgOi = Number(legRaw.changeinOpenInterest ?? 0);
         const vol = Number(legRaw.totalTradedVolume ?? 0);
         if (optionType === 'CE') {
           totalCeOi += oi;
+          netCeChgOi += chgOi;
           totalCeVol += vol;
           callWalls.push({ strike, oi });
         } else {
           totalPeOi += oi;
+          netPeChgOi += chgOi;
           totalPeVol += vol;
           putWalls.push({ strike, oi });
         }
@@ -185,6 +190,10 @@ export function analyzeOptionChain(params: {
     atmStrike,
     atmStraddlePrice,
     ivSkew,
+    totalCeOi,
+    totalPeOi,
+    netCeChgOi,
+    netPeChgOi,
     topCallWalls: callWalls.slice(0, 3),
     topPutWalls: putWalls.slice(0, 3),
     rows,

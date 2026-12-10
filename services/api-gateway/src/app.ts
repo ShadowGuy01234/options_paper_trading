@@ -239,6 +239,26 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
     }
   );
 
+  app.get<{ Params: { symbol: string } }>(
+    '/api/analytics/oi-shifts/:symbol',
+    async (req, reply) => {
+      const symbol = req.params.symbol.toUpperCase();
+      const cached = await deps.redis.get(REDIS_KEYS.cacheOiShifts(symbol));
+      if (cached) {
+        metrics.cacheHits++;
+        reply.header('x-cache', 'HIT');
+        return JSON.parse(cached);
+      }
+      metrics.cacheMisses++;
+      const res = await forwardJson(
+        deps.config.analyticsUrl,
+        `/oi-shifts/${encodeURIComponent(symbol)}`,
+        { timeoutMs: 2000, requestId: String(req.headers['x-request-id']) }
+      );
+      return reply.status(res.status).send(res.data);
+    }
+  );
+
   app.post('/api/analytics/breakeven', async (req, reply) => {
     const res = await forwardJson(deps.config.analyticsUrl, '/analytics/breakeven', {
       method: 'POST',
@@ -415,7 +435,16 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
       const client: WsClient = {
         send: (msg: string) => socket.send(msg),
         readyState: socket.readyState,
-        subscriptions: new Set(['indices', 'macro', 'patterns', 'orders', 'ai_alerts', 'chain', 'candles'])
+        subscriptions: new Set([
+          'indices',
+          'macro',
+          'patterns',
+          'orders',
+          'ai_alerts',
+          'chain',
+          'candles',
+          'oi_shifts'
+        ])
       };
       wsClients.add(client);
 
@@ -452,7 +481,8 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
       REDIS_KEYS.PUBSUB_PATTERNS,
       REDIS_KEYS.PUBSUB_ORDERS,
       REDIS_KEYS.PUBSUB_AI_ALERTS,
-      REDIS_KEYS.PUBSUB_MACRO
+      REDIS_KEYS.PUBSUB_MACRO,
+      REDIS_KEYS.PUBSUB_OI_SHIFTS
     ];
     void deps.subRedis.subscribe(...channels);
     deps.subRedis.on('message', (channel: string, raw: string) => {

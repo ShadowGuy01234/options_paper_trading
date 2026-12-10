@@ -5,6 +5,7 @@ import type {
   CreateOrderInput,
   IndexQuote,
   MacroSnapshot,
+  OiShiftSignal,
   OptionChainAnalytics,
   Order,
   Position,
@@ -54,6 +55,7 @@ export function RightTerminalDock({
   indices,
   macro,
   chain,
+  oiShifts = [],
   selectedLeg,
   onSelectLeg,
   onDismissLeg,
@@ -90,6 +92,7 @@ export function RightTerminalDock({
   indices: IndexQuote[];
   macro?: MacroSnapshot;
   chain: OptionChainAnalytics | null;
+  oiShifts?: OiShiftSignal[];
   selectedLeg: SelectedOptionLeg | null;
   onSelectLeg: (leg: SelectedOptionLeg) => void;
   onDismissLeg: () => void;
@@ -197,6 +200,7 @@ export function RightTerminalDock({
               <OptionChain
                 chain={chain}
                 chainSymbol={chainSymbol}
+                oiShifts={oiShifts}
                 onSelectChainSymbol={handleChainSymbolSelect}
                 onSelectExpiry={onSelectExpiry}
                 selectedLeg={selectedLeg}

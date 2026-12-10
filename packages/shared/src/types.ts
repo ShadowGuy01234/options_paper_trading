@@ -81,6 +81,33 @@ export interface OptionSideQuote {
   greeks: OptionGreeks;
 }
 
+export type OiShiftKind =
+  | 'FLOOR_TO_CEILING'
+  | 'CEILING_TO_FLOOR'
+  | 'PUT_UNWINDING'
+  | 'CALL_SHORT_COVERING'
+  | 'HEAVY_PUT_BUILDUP'
+  | 'HEAVY_CALL_BUILDUP';
+
+export interface OiShiftSignal {
+  id: string;
+  symbol: string;
+  indexSymbol: string;
+  ts: number;
+  strike: number;
+  spotPrice: number;
+  kind: OiShiftKind;
+  direction: PatternDirection;
+  ceOi: number;
+  peOi: number;
+  ceOiDelta: number;
+  peOiDelta: number;
+  ceChgOiIntraday: number;
+  peChgOiIntraday: number;
+  severity: 'MEDIUM' | 'HIGH';
+  summary: string;
+}
+
 export interface OptionChainAnalytics {
   symbol: string;
   expiry: string;
@@ -92,6 +119,11 @@ export interface OptionChainAnalytics {
   atmStrike: number;
   atmStraddlePrice: number;
   ivSkew: number;
+  totalCeOi?: number;
+  totalPeOi?: number;
+  netCeChgOi?: number;
+  netPeChgOi?: number;
+  recentOiShifts?: OiShiftSignal[];
   topCallWalls: Array<{ strike: number; oi: number }>;
   topPutWalls: Array<{ strike: number; oi: number }>;
   rows: OptionStrikeRow[];

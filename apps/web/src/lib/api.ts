@@ -7,6 +7,7 @@ import type {
   CreatePatternInput,
   IndexQuote,
   MacroSnapshot,
+  OiShiftSignal,
   OptionChainAnalytics,
   Order,
   PatternConfig,
@@ -82,6 +83,9 @@ export const api = {
     apiFetch<OptionChainAnalytics>(
       `/api/analytics/option-chain/${encodeURIComponent(symbol)}${expiry ? `?expiry=${encodeURIComponent(expiry)}` : ''}`
     ),
+
+  getOiShifts: (symbol: string) =>
+    apiFetch<OiShiftSignal[]>(`/api/analytics/oi-shifts/${encodeURIComponent(symbol)}`),
 
   calcBreakeven: (req: BreakevenRequest) =>
     apiFetch<BreakevenResult>('/api/analytics/breakeven', {
