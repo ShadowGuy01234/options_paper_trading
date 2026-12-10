@@ -345,7 +345,14 @@ async function main(): Promise<void> {
           }
         }
       } catch (err) {
-        app.log.warn({ err: (err as Error).message }, 'Stream consumer retry');
+        const msg = (err as Error).message;
+        if (msg.includes('NOGROUP')) {
+          await streamRedis
+            .xgroup('CREATE', REDIS_KEYS.STREAM_TICKS, STREAM_GROUP, '0', 'MKSTREAM')
+            .catch(() => undefined);
+          continue;
+        }
+        app.log.warn({ err: msg }, 'Stream consumer retry');
         await new Promise((r) => setTimeout(r, 1000));
       }
     }
