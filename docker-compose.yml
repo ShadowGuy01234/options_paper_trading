@@ -6,7 +6,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-paper_trade}
       POSTGRES_USER: ${POSTGRES_USER:-paper_trade}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-paper_trade_secret}
-    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "max_connections=100", "-c", "wal_level=replica"]
+    command: ["postgres", "-c", "shared_buffers=384MB", "-c", "max_connections=100", "-c", "wal_level=replica"]
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./db/migrations:/docker-entrypoint-initdb.d:ro
@@ -20,7 +20,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 1024M
+          memory: 1536M
 
   redis:
     image: redis:7-alpine
@@ -69,10 +69,11 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+      start_period: 15s
     deploy:
       resources:
         limits:
-          memory: 320M
+          memory: 384M
 
   analytics-service:
     build:
@@ -84,7 +85,7 @@ services:
     environment:
       SERVICE_NAME: analytics-service
       PORT: 4002
-      NODE_OPTIONS: --max-old-space-size=320
+      NODE_OPTIONS: --max-old-space-size=384
       DATABASE_URL: postgres://${POSTGRES_USER:-paper_trade}:${POSTGRES_PASSWORD:-paper_trade_secret}@postgres:5432/${POSTGRES_DB:-paper_trade}
       REDIS_URL: redis://redis:6379
       RISK_FREE_RATE: ${RISK_FREE_RATE:-0.068}
@@ -100,10 +101,11 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+      start_period: 15s
     deploy:
       resources:
         limits:
-          memory: 384M
+          memory: 512M
 
   trading-engine:
     build:
@@ -115,7 +117,7 @@ services:
     environment:
       SERVICE_NAME: trading-engine
       PORT: 4003
-      NODE_OPTIONS: --max-old-space-size=320
+      NODE_OPTIONS: --max-old-space-size=384
       DATABASE_URL: postgres://${POSTGRES_USER:-paper_trade}:${POSTGRES_PASSWORD:-paper_trade_secret}@postgres:5432/${POSTGRES_DB:-paper_trade}
       REDIS_URL: redis://redis:6379
       INITIAL_VIRTUAL_CAPITAL: ${INITIAL_VIRTUAL_CAPITAL:-1000000}
@@ -131,10 +133,11 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+      start_period: 15s
     deploy:
       resources:
         limits:
-          memory: 384M
+          memory: 512M
 
   ai-copilot:
     build:
@@ -146,7 +149,7 @@ services:
     environment:
       SERVICE_NAME: ai-copilot
       PORT: 4004
-      NODE_OPTIONS: --max-old-space-size=200
+      NODE_OPTIONS: --max-old-space-size=256
       DATABASE_URL: postgres://${POSTGRES_USER:-paper_trade}:${POSTGRES_PASSWORD:-paper_trade_secret}@postgres:5432/${POSTGRES_DB:-paper_trade}
       REDIS_URL: redis://redis:6379
       ANALYTICS_URL: http://analytics-service:4002
@@ -172,10 +175,11 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+      start_period: 15s
     deploy:
       resources:
         limits:
-          memory: 256M
+          memory: 384M
 
   api-gateway:
     build:
@@ -187,7 +191,7 @@ services:
     environment:
       SERVICE_NAME: api-gateway
       PORT: 4000
-      NODE_OPTIONS: --max-old-space-size=200
+      NODE_OPTIONS: --max-old-space-size=256
       REDIS_URL: redis://redis:6379
       MARKET_INGESTOR_URL: http://market-ingestor:4001
       ANALYTICS_URL: http://analytics-service:4002
@@ -214,10 +218,11 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+      start_period: 15s
     deploy:
       resources:
         limits:
-          memory: 256M
+          memory: 384M
 
   caddy:
     build:
@@ -241,6 +246,23 @@ services:
       resources:
         limits:
           memory: 128M
+
+  # One-shot admin runner (docker compose --profile tools run --rm db-tools ...)
+  db-tools:
+    build:
+      context: .
+      dockerfile: Dockerfile.tools
+    profiles: ["tools"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-paper_trade}:${POSTGRES_PASSWORD:-paper_trade_secret}@postgres:5432/${POSTGRES_DB:-paper_trade}
+      GATEWAY_URL: http://api-gateway:4000
+      APP_USERNAME: ${APP_USERNAME:-trader}
+      APP_PASSWORD: ${APP_PASSWORD:-papertrade-dev}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - paper_trade_net
 
 networks:
   paper_trade_net:
