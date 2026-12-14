@@ -9,3 +9,5 @@ Thumbs.db
 keys/
 *.key
 keys/*
+brag-output/
+brag-output-*/
