@@ -106,7 +106,7 @@ export function WorkspaceShell({
               <div className="w-3.5 h-3.5 rounded-full border-2 border-white/90" />
             </div>
             <span className="text-[15px] font-semibold tracking-tight text-ink-primary">
-              Terminal
+              StrikeLab
             </span>
             <span
               className={`w-2 h-2 rounded-full ${wsConnected ? 'bg-bull' : 'bg-bear'}`}
@@ -295,7 +295,7 @@ export function WorkspaceShell({
           <button
             onClick={onToggleTheme}
             className="p-1.5 rounded-md text-ink-secondary hover:text-ink-primary hover:bg-elevated"
-            title={theme === 'light' ? 'Switch to Dark Terminal' : 'Switch to Light Terminal'}
+            title={theme === 'light' ? 'Switch to Dark Mode' : 'Switch to Light Mode'}
           >
             {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
           </button>

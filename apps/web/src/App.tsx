@@ -326,7 +326,7 @@ export default function App() {
               <div className="w-3.5 h-3.5 rounded-full border-2 border-white/90" />
             </div>
             <div>
-              <h1 className="text-base font-semibold text-ink-primary">Terminal</h1>
+              <h1 className="text-base font-semibold text-ink-primary">StrikeLab</h1>
               <p className="text-xs text-ink-secondary">Options &amp; Paper Trading Desk</p>
             </div>
           </div>
@@ -347,7 +347,7 @@ export default function App() {
           </div>
           {loginErr && <p className="text-xs text-bear-text">{loginErr}</p>}
           <Button type="submit" variant="primary" className="w-full">
-            Enter Trading Terminal
+            Enter StrikeLab
           </Button>
         </form>
       </div>

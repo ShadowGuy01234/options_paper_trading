@@ -1,4 +1,4 @@
-# Terminal — AI-Assisted NSE Options & Paper Trading Platform
+# StrikeLab — AI-Assisted NSE Options & Paper Trading Platform
 
 Microservice paper trading terminal built with **TypeScript, Node.js, Fastify, Redis 7, PostgreSQL 16, Caddy 2, and React + TradingView Lightweight Charts**, sized for an **Oracle Cloud Always Free Arm Compute Instance (`VM.Standard.A1.Flex`, `linux/arm64`, 2 OCPUs, 12 GB RAM)**.
 
