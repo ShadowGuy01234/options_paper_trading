@@ -100,10 +100,14 @@ async function main(): Promise<void> {
       is_closed: boolean;
     }>(
       `SELECT symbol, timeframe, ts, open, high, low, close, volume, vwap, is_closed
-       FROM candles
-       WHERE high > low
-       ORDER BY ts DESC
-       LIMIT 1500`
+       FROM (
+         SELECT symbol, timeframe, ts, open, high, low, close, volume, vwap, is_closed,
+                ROW_NUMBER() OVER (PARTITION BY symbol, timeframe ORDER BY ts DESC) AS rn
+         FROM candles
+         WHERE timeframe = '1D' OR high > low
+       ) ranked
+       WHERE rn <= 600
+       ORDER BY ts DESC`
     )
     .catch(() => ({ rows: [] }));
 
@@ -402,7 +406,7 @@ async function main(): Promise<void> {
           is_closed: boolean;
         }>(
           `SELECT symbol, timeframe, ts, open, high, low, close, volume, vwap, is_closed
-           FROM candles WHERE symbol = $1 AND timeframe = $2 AND high > low
+           FROM candles WHERE symbol = $1 AND timeframe = $2 AND ($2 = '1D' OR high > low)
            ORDER BY ts DESC LIMIT $3`,
           [symbol, tf, limit]
         );

@@ -50,6 +50,63 @@ function aggregatePointsToBars(
   return Array.from(map.values()).sort((a, b) => a.tsSec - b.tsSec);
 }
 
+async function fetchYahooDailyBars(yahooTicker: string, range = '2y'): Promise<SeedBar[]> {
+  try {
+    const res = await fetch(
+      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooTicker)}?range=${range}&interval=1d`,
+      {
+        signal: AbortSignal.timeout(8000),
+        headers: { 'User-Agent': UA, Accept: 'application/json' }
+      }
+    );
+    if (!res.ok) return [];
+    const json = (await res.json()) as {
+      chart?: {
+        result?: Array<{
+          timestamp?: number[];
+          indicators?: {
+            quote?: Array<{
+              open?: Array<number | null>;
+              high?: Array<number | null>;
+              low?: Array<number | null>;
+              close?: Array<number | null>;
+              volume?: Array<number | null>;
+            }>;
+          };
+        }>;
+      };
+    };
+    const result = json.chart?.result?.[0];
+    const timestamps = result?.timestamp ?? [];
+    const quote = result?.indicators?.quote?.[0];
+    if (!quote || timestamps.length === 0) return [];
+
+    const bars: SeedBar[] = [];
+    for (let i = 0; i < timestamps.length; i++) {
+      const ts = timestamps[i];
+      const o = quote.open?.[i];
+      const h = quote.high?.[i];
+      const l = quote.low?.[i];
+      const c = quote.close?.[i];
+      const v = quote.volume?.[i];
+      if (!ts || o == null || h == null || l == null || c == null || c <= 0) continue;
+      // Align daily candle timestamp to midnight UTC of that trading date
+      const dayBucket = Math.floor(ts / 86400) * 86400;
+      bars.push({
+        tsSec: dayBucket,
+        open: Number(o.toFixed(2)),
+        high: Number(h.toFixed(2)),
+        low: Number(l.toFixed(2)),
+        close: Number(c.toFixed(2)),
+        volume: v && v > 0 ? Math.round(v) : 150_000
+      });
+    }
+    return bars;
+  } catch {
+    return [];
+  }
+}
+
 async function fetchNsePoints(
   symbol: string,
   flag: '1D' | '1Y'
@@ -184,7 +241,7 @@ function buildChainForSpot(
 async function seed(): Promise<void> {
   const pool = new pg.Pool({ connectionString: DATABASE_URL });
 
-  const [nifty1d, bank1d, fin1d, nifty1y, bank1y, fin1y, niftyExp, bankExp, finExp] =
+  const [nifty1d, bank1d, fin1d, nifty1y, bank1y, fin1y, nifty2y, bank2y, fin2y, niftyExp, bankExp, finExp] =
     await Promise.all([
       fetchNsePoints('NIFTY 50', '1D'),
       fetchNsePoints('NIFTY BANK', '1D'),
@@ -192,6 +249,9 @@ async function seed(): Promise<void> {
       fetchNsePoints('NIFTY 50', '1Y'),
       fetchNsePoints('NIFTY BANK', '1Y'),
       fetchNsePoints('NIFTY FIN SERVICE', '1Y'),
+      fetchYahooDailyBars('^NSEI', '2y'),
+      fetchYahooDailyBars('^NSEBANK', '2y'),
+      fetchYahooDailyBars('NIFTY_FIN_SERVICE.NS', '2y'),
       fetchNearestExpiries('NIFTY'),
       fetchNearestExpiries('BANKNIFTY'),
       fetchNearestExpiries('FINNIFTY')
@@ -214,9 +274,9 @@ async function seed(): Promise<void> {
 
     // Insert multi-timeframe bars for NIFTY 50, NIFTY BANK, NIFTY FIN SERVICE
     const rawBySymbol = [
-      { symbol: 'NIFTY 50', intraday: nifty1d, daily: nifty1y },
-      { symbol: 'NIFTY BANK', intraday: bank1d, daily: bank1y },
-      { symbol: 'NIFTY FIN SERVICE', intraday: fin1d, daily: fin1y }
+      { symbol: 'NIFTY 50', intraday: nifty1d, dailyNse: nifty1y, dailyOhlc: nifty2y },
+      { symbol: 'NIFTY BANK', intraday: bank1d, dailyNse: bank1y, dailyOhlc: bank2y },
+      { symbol: 'NIFTY FIN SERVICE', intraday: fin1d, dailyNse: fin1y, dailyOhlc: fin2y }
     ];
 
     for (const item of rawBySymbol) {
@@ -244,8 +304,18 @@ async function seed(): Promise<void> {
         }
       }
 
-      // 1D bars from 1Y series + today's intraday session bar
-      const dailyBars = aggregatePointsToBars([...item.daily, ...item.intraday], 86400);
+      // 1D bars: merge 1Y NSE fallback + 2Y Yahoo OHLCV (with real H/L wicks) + today's intraday session
+      const dailyMap = new Map<number, SeedBar>();
+      for (const b of aggregatePointsToBars(item.dailyNse, 86400)) {
+        dailyMap.set(b.tsSec, b);
+      }
+      for (const b of item.dailyOhlc) {
+        dailyMap.set(b.tsSec, b);
+      }
+      for (const b of aggregatePointsToBars(item.intraday, 86400)) {
+        dailyMap.set(b.tsSec, b);
+      }
+      const dailyBars = Array.from(dailyMap.values()).sort((a, b) => a.tsSec - b.tsSec);
       for (const b of dailyBars) {
         await pool.query(
           `INSERT INTO candles (symbol, timeframe, ts, open, high, low, close, volume, vwap, is_closed)

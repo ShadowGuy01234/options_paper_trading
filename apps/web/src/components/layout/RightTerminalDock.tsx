@@ -77,7 +77,8 @@ export function RightTerminalDock({
   rangeResult,
   onSendChat,
   aiSubTab,
-  onSelectAiSubTab
+  onSelectAiSubTab,
+  enabledTabs
 }: {
   open: boolean;
   onToggleOpen: () => void;
@@ -134,6 +135,7 @@ export function RightTerminalDock({
   onSendChat: (msg: string) => Promise<string>;
   aiSubTab: AiSubTab;
   onSelectAiSubTab: (tab: AiSubTab) => void;
+  enabledTabs?: RightDockTab[];
 }) {
   const [loadingBriefing, setLoadingBriefing] = useState(false);
   const [chatInput, setChatInput] = useState('');
@@ -152,7 +154,7 @@ export function RightTerminalDock({
 
   const unrealizedTotal = positions.reduce((acc, p) => acc + (ltpLookup(p) - p.avgPrice) * p.netQty, 0);
 
-  const railItems: Array<{
+  const allRailItems: Array<{
     id: RightDockTab;
     label: string;
     icon: typeof Layers;
@@ -167,6 +169,12 @@ export function RightTerminalDock({
     { id: 'BALANCE', label: 'Balance', icon: Wallet },
     { id: 'AI', label: 'AI Pilot', icon: Sparkles, badge: unreadAlerts || undefined }
   ];
+
+  const railItems = enabledTabs
+    ? allRailItems.filter((item) => enabledTabs.includes(item.id))
+    : allRailItems;
+
+  if (railItems.length === 0) return null;
 
   const renderPanelHeader = (title: string) => (
     <div className="h-10 px-3 border-b border-hairline flex items-center justify-between shrink-0 bg-surface">

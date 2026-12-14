@@ -245,7 +245,9 @@ export function CandleWorkspace({
   onToggleRightPanel,
   onInspectChain,
   onOpenPatternStudio,
-  onAskRange
+  onAskRange,
+  showChartExtras = true,
+  defaultQuickSession = '1y'
 }: {
   symbol: string;
   onSelectSymbol?: (symbol: string) => void;
@@ -265,6 +267,8 @@ export function CandleWorkspace({
   onInspectChain?: () => void;
   onOpenPatternStudio: () => void;
   onAskRange: (fromTs: number, toTs: number, question: string) => Promise<void>;
+  showChartExtras?: boolean;
+  defaultQuickSession?: QuickSession;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -297,7 +301,7 @@ export function CandleWorkspace({
   const [showVwap, setShowVwap] = useState(false);
   const [showBb, setShowBb] = useState(false);
   const [showVol, setShowVol] = useState(true);
-  const [showOiShifts, setShowOiShifts] = useState(true);
+  const [showOiShifts, setShowOiShifts] = useState(showChartExtras);
   const [showOiWalls, setShowOiWalls] = useState(false);
   const [dismissedShiftId, setDismissedShiftId] = useState<string | null>(null);
   const [showOverlays, setShowOverlays] = useState(true);
@@ -309,7 +313,14 @@ export function CandleWorkspace({
   const [scaleMode, setScaleMode] = useState<PriceScaleMode>(PriceScaleMode.Normal);
   const [autoScale, setAutoScale] = useState(true);
   const [expanded, setExpanded] = useState(false);
-  const [quickSession, setQuickSession] = useState<QuickSession | null>('1d');
+  const [quickSession, setQuickSession] = useState<QuickSession | null>(defaultQuickSession);
+
+  useEffect(() => {
+    setShowOiShifts(showChartExtras);
+    if (!showChartExtras) {
+      setActiveTool('CURSOR');
+    }
+  }, [showChartExtras]);
 
   const [rangeStart, setRangeStart] = useState<number | null>(null);
   const [rangeEnd, setRangeEnd] = useState<number | null>(null);
@@ -1395,52 +1406,58 @@ export function CandleWorkspace({
             )}
           </div>
 
-          <button
-            onClick={onOpenPatternStudio}
-            className="h-7 px-2 rounded text-xs text-ink-secondary hover:text-ink-primary hover:bg-elevated flex items-center gap-1"
-            title="Custom candlestick pattern rules"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Patterns</span>
-          </button>
+          {showChartExtras && (
+            <>
+              <button
+                onClick={onOpenPatternStudio}
+                className="h-7 px-2 rounded text-xs text-ink-secondary hover:text-ink-primary hover:bg-elevated flex items-center gap-1"
+                title="Custom candlestick pattern rules"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Patterns</span>
+              </button>
 
-          <button
-            onClick={() => {
-              const next = activeTool === 'RANGE' ? 'CURSOR' : 'RANGE';
-              setActiveTool(next);
-              if (next === 'RANGE') {
-                setRangeStart(null);
-                setRangeEnd(null);
-              }
-            }}
-            className={`h-7 px-2.5 rounded text-xs font-medium flex items-center gap-1 border ${
-              activeTool === 'RANGE'
-                ? 'bg-cobalt/10 text-cobalt border-cobalt/30'
-                : 'border-transparent text-ink-secondary hover:text-ink-primary hover:bg-elevated'
-            }`}
-            title="Select a candle range to ask AI"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">
-              {activeTool === 'RANGE' ? 'Pick 2 bars' : 'AI Range'}
-            </span>
-          </button>
+              <button
+                onClick={() => {
+                  const next = activeTool === 'RANGE' ? 'CURSOR' : 'RANGE';
+                  setActiveTool(next);
+                  if (next === 'RANGE') {
+                    setRangeStart(null);
+                    setRangeEnd(null);
+                  }
+                }}
+                className={`h-7 px-2.5 rounded text-xs font-medium flex items-center gap-1 border ${
+                  activeTool === 'RANGE'
+                    ? 'bg-cobalt/10 text-cobalt border-cobalt/30'
+                    : 'border-transparent text-ink-secondary hover:text-ink-primary hover:bg-elevated'
+                }`}
+                title="Select a candle range to ask AI"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">
+                  {activeTool === 'RANGE' ? 'Pick 2 bars' : 'AI Range'}
+                </span>
+              </button>
+            </>
+          )}
         </div>
 
         {/* Right Controls: Hold Lock, Auto, Screenshot, Expand, Side Panel Toggle */}
         <div className="flex items-center gap-1">
-          <button
-            onClick={toggleHoldPosition}
-            className={`h-7 px-2 rounded text-xs font-medium flex items-center gap-1 border transition-colors ${
-              holdPosition
-                ? 'bg-cobalt/10 text-cobalt border-cobalt/30'
-                : 'border-transparent text-ink-secondary hover:text-ink-primary hover:bg-elevated'
-            }`}
-            title="Hold chart position & zoom across live ticks and panel resizes"
-          >
-            {holdPosition ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-            <span className="hidden xl:inline">{holdPosition ? 'Holding Pos' : 'Hold Pos'}</span>
-          </button>
+          {showChartExtras && (
+            <button
+              onClick={toggleHoldPosition}
+              className={`h-7 px-2 rounded text-xs font-medium flex items-center gap-1 border transition-colors ${
+                holdPosition
+                  ? 'bg-cobalt/10 text-cobalt border-cobalt/30'
+                  : 'border-transparent text-ink-secondary hover:text-ink-primary hover:bg-elevated'
+              }`}
+              title="Hold chart position & zoom across live ticks and panel resizes"
+            >
+              {holdPosition ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+              <span className="hidden xl:inline">{holdPosition ? 'Holding Pos' : 'Hold Pos'}</span>
+            </button>
+          )}
 
           {(holdPosition || scrolledAway) && (
             <button
@@ -1453,13 +1470,15 @@ export function CandleWorkspace({
             </button>
           )}
 
-          <button
-            onClick={handleSnapshot}
-            className="p-1.5 rounded text-ink-secondary hover:text-ink-primary hover:bg-elevated"
-            title="Save chart PNG snapshot"
-          >
-            <Camera className="w-3.5 h-3.5" />
-          </button>
+          {showChartExtras && (
+            <button
+              onClick={handleSnapshot}
+              className="p-1.5 rounded text-ink-secondary hover:text-ink-primary hover:bg-elevated"
+              title="Save chart PNG snapshot"
+            >
+              <Camera className="w-3.5 h-3.5" />
+            </button>
+          )}
 
           <button
             onClick={() => setExpanded((v) => !v)}
@@ -1525,7 +1544,8 @@ export function CandleWorkspace({
       {/* Middle Split: Left Drawing Tool Rail + Main Canvas */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* TradingView-style Left Vertical Tool Rail */}
-        <aside className="w-11 border-r border-hairline bg-surface flex flex-col items-center py-2 gap-1 shrink-0 text-ink-secondary">
+        {showChartExtras && (
+          <aside className="w-11 border-r border-hairline bg-surface flex flex-col items-center py-2 gap-1 shrink-0 text-ink-secondary">
           {(
             [
               { id: 'CURSOR', icon: Crosshair, title: 'Crosshair & Pan (hold mouse to drag)' },
@@ -1622,6 +1642,7 @@ export function CandleWorkspace({
             <Trash2 className="w-4 h-4" />
           </button>
         </aside>
+        )}
 
         {/* Chart Drawing Canvas */}
         <div className="relative flex-1 min-w-0 min-h-0 bg-surface">

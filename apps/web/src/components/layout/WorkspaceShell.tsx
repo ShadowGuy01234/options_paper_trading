@@ -9,7 +9,8 @@ import {
   Play,
   RotateCcw,
   Search,
-  Sun
+  Sun,
+  Wand2
 } from 'lucide-react';
 import type { ChartTheme } from '../chart/CandleWorkspace';
 import { formatInr } from '../ui/Primitives';
@@ -36,6 +37,9 @@ export function WorkspaceShell({
   onToggleTheme,
   onOpenMacro,
   onOpenAlerts,
+  onOpenWizard,
+  showMacro = true,
+  showAlerts = true,
   onLogout,
   children
 }: {
@@ -58,6 +62,9 @@ export function WorkspaceShell({
   onToggleTheme: () => void;
   onOpenMacro: () => void;
   onOpenAlerts: () => void;
+  onOpenWizard?: () => void;
+  showMacro?: boolean;
+  showAlerts?: boolean;
   onLogout: () => void;
   children: React.ReactNode;
 }) {
@@ -249,26 +256,41 @@ export function WorkspaceShell({
             </div>
           )}
 
-          <button
-            onClick={onOpenMacro}
-            className="p-1.5 rounded-md text-ink-secondary hover:text-ink-primary hover:bg-elevated"
-            title="Global Macro & Commodities"
-          >
-            <Globe2 className="w-4 h-4" />
-          </button>
+          {onOpenWizard && (
+            <button
+              onClick={onOpenWizard}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium text-ink-secondary hover:text-ink-primary hover:bg-elevated border border-hairline"
+              title="Customize what you see (Setup Wizard)"
+            >
+              <Wand2 className="w-3.5 h-3.5 text-cobalt" />
+              <span className="hidden sm:inline">Customize</span>
+            </button>
+          )}
 
-          <button
-            onClick={onOpenAlerts}
-            className="relative p-1.5 rounded-md text-ink-secondary hover:text-ink-primary hover:bg-elevated"
-            title="AI 5m Pattern Alerts & Co-Pilot (Ctrl+K)"
-          >
-            <Bell className="w-4 h-4" />
-            {unreadAlerts > 0 && (
-              <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-bear text-white text-[10px] font-mono font-semibold flex items-center justify-center">
-                {unreadAlerts}
-              </span>
-            )}
-          </button>
+          {showMacro && (
+            <button
+              onClick={onOpenMacro}
+              className="p-1.5 rounded-md text-ink-secondary hover:text-ink-primary hover:bg-elevated"
+              title="Global Macro & Commodities"
+            >
+              <Globe2 className="w-4 h-4" />
+            </button>
+          )}
+
+          {showAlerts && (
+            <button
+              onClick={onOpenAlerts}
+              className="relative p-1.5 rounded-md text-ink-secondary hover:text-ink-primary hover:bg-elevated"
+              title="AI 5m Pattern Alerts & Co-Pilot (Ctrl+K)"
+            >
+              <Bell className="w-4 h-4" />
+              {unreadAlerts > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-bear text-white text-[10px] font-mono font-semibold flex items-center justify-center">
+                  {unreadAlerts}
+                </span>
+              )}
+            </button>
+          )}
 
           <button
             onClick={onToggleTheme}
@@ -325,7 +347,8 @@ export function WorkspaceShell({
           </div>
         )}
 
-        {(macro?.assets ?? []).slice(0, 4).map((m) => (
+        {showMacro &&
+          (macro?.assets ?? []).slice(0, 4).map((m) => (
           <button
             key={m.ticker}
             onClick={onOpenMacro}

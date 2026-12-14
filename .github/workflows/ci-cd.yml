@@ -1,0 +1,113 @@
+name: CI & Deploy to Oracle Cloud
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      reseed_replay:
+        description: 'Re-run seed:replay after deploy'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  ci:
+    name: Typecheck, Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build workspaces
+        run: npm run build
+
+      - name: Run unit tests
+        run: npm test
+
+  deploy:
+    name: Deploy to OCI (VM.Standard.A1.Flex)
+    needs: ci
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-oci
+      cancel-in-progress: false
+    steps:
+      - name: Check required deploy secrets
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+        run: |
+          if [ -z "$OCI_HOST" ] || [ -z "$OCI_SSH_KEY" ]; then
+            echo "::error::Missing OCI_HOST or OCI_SSH_KEY repository secret."
+            exit 1
+          fi
+
+      - name: Deploy via SSH
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_USER: ${{ secrets.OCI_USER || 'ubuntu' }}
+          OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+          RESEED_REPLAY: ${{ inputs.reseed_replay || false }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$OCI_SSH_KEY" > ~/.ssh/oci_deploy_key
+          chmod 600 ~/.ssh/oci_deploy_key
+
+          ssh -i ~/.ssh/oci_deploy_key \
+            -o StrictHostKeyChecking=accept-new \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=10 \
+            "${OCI_USER}@${OCI_HOST}" bash -s -- "$RESEED_REPLAY" <<'EOF'
+          set -euo pipefail
+          RESEED_REPLAY="${1:-false}"
+          cd ~/options_paper_trading
+
+          echo "==> Pulling latest main..."
+          git pull --ff-only origin main
+
+          echo "==> Building & restarting stack (COMPOSE_PARALLEL_LIMIT=2)..."
+          COMPOSE_PARALLEL_LIMIT=2 docker compose up --build -d
+          COMPOSE_PARALLEL_LIMIT=2 docker compose --profile tools build db-tools
+
+          echo "==> Running DB migrations..."
+          docker compose --profile tools run --rm db-tools npm run migrate
+
+          if [ "${RESEED_REPLAY:-false}" = "true" ]; then
+            echo "==> Refreshing Replay dataset..."
+            docker compose --profile tools run --rm db-tools npm run seed:replay || true
+            docker compose restart analytics-service market-ingestor ai-copilot
+          fi
+
+          echo "==> Cleaning dangling Docker images..."
+          docker image prune -f
+
+          echo "==> Verifying /healthz..."
+          for _ in 1 2 3 4 5 6; do
+            if curl -fsS http://127.0.0.1/healthz >/dev/null 2>&1; then
+              echo "Healthcheck passed!"
+              docker compose ps
+              exit 0
+            fi
+            sleep 3
+          done
+
+          echo "Healthcheck failed!" >&2
+          docker compose ps
+          exit 1
+          EOF

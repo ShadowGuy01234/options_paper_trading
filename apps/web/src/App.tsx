@@ -31,9 +31,34 @@ import type { SelectedOptionLeg } from './components/options/OptionChain';
 import { MacroDrawer } from './components/macro/MacroDrawer';
 import { CustomPatternModal } from './components/patterns/CustomPatternModal';
 import type { AiAlertItem } from './components/ai/CopilotDrawer';
+import {
+  loadWorkspacePrefs,
+  saveWorkspacePrefs,
+  WorkspaceWizardModal,
+  type ChartRangeDefault,
+  type WorkspacePrefs
+} from './components/onboarding/WorkspaceWizardModal';
 import { Button } from './components/ui/Primitives';
 
 const THEME_STORAGE_KEY = 'pt_theme';
+
+function rangeToTimeframe(range: ChartRangeDefault): Timeframe {
+  if (range === '1d') return '5m';
+  if (range === '5d') return '15m';
+  return '1D';
+}
+
+function prefsToEnabledTabs(p: WorkspacePrefs): RightDockTab[] {
+  const tabs: RightDockTab[] = [];
+  if (p.showPositionsOrders) tabs.push('POSITIONS');
+  if (p.showOptionChain) tabs.push('CHAIN');
+  if (p.showPositionsOrders) tabs.push('ORDERS');
+  if (p.preset === 'pro') {
+    tabs.push('WATCHLIST', 'DEPTH', 'HOLDINGS', 'BALANCE');
+  }
+  if (p.showAiCopilot) tabs.push('AI');
+  return tabs;
+}
 
 export default function App() {
   const [token, setToken] = useState(getStoredToken());
@@ -62,8 +87,14 @@ export default function App() {
     }
   }, [theme]);
 
-  const [activeSymbol, setActiveSymbol] = useState('NIFTY 50');
-  const [timeframe, setTimeframe] = useState<Timeframe>('5m');
+  const [initialPrefState] = useState(() => loadWorkspacePrefs());
+  const [workspacePrefs, setWorkspacePrefs] = useState<WorkspacePrefs>(initialPrefState.prefs);
+  const [wizardOpen, setWizardOpen] = useState(!initialPrefState.isConfigured);
+
+  const [activeSymbol, setActiveSymbol] = useState<string>(initialPrefState.prefs.defaultSymbol);
+  const [timeframe, setTimeframe] = useState<Timeframe>(() =>
+    rangeToTimeframe(initialPrefState.prefs.defaultRange)
+  );
   const [selectedExpiry, setSelectedExpiry] = useState<string | undefined>(undefined);
 
   const [indices, setIndices] = useState<IndexQuote[]>([]);
@@ -132,7 +163,7 @@ export default function App() {
     ]);
 
     const resolvedMode: TradingMode = rStatus?.mode ?? 'REPLAY';
-    const cRes = await api.getCandles(activeSymbol, timeframe, 400, resolvedMode).catch(() => null);
+    const cRes = await api.getCandles(activeSymbol, timeframe, 600, resolvedMode).catch(() => null);
 
     if (rStatus) setReplayStatus(rStatus);
     if (idxRes?.payload) setIndices(idxRes.payload);
@@ -336,7 +367,7 @@ export default function App() {
         if (body.action === 'RESTART') {
           setOiShifts([]);
         }
-        const cRes = await api.getCandles(activeSymbol, timeframe, 400, next.mode).catch(() => null);
+        const cRes = await api.getCandles(activeSymbol, timeframe, 600, next.mode).catch(() => null);
         if (cRes) {
           setCandles(cRes.candles);
           setIndicators(cRes.indicators);
@@ -357,6 +388,9 @@ export default function App() {
         setAiSubTab('ALERTS');
         setRightPanelOpen(true);
       }}
+      onOpenWizard={() => setWizardOpen(true)}
+      showMacro={workspacePrefs.showMacro}
+      showAlerts={workspacePrefs.showAiCopilot}
       onLogout={() => {
         clearStoredToken();
         setToken('');
@@ -376,6 +410,8 @@ export default function App() {
         chain={chain}
         activeBreakeven={activeBreakeven}
         theme={theme}
+        showChartExtras={workspacePrefs.showChartExtras}
+        defaultQuickSession={workspacePrefs.defaultRange}
         rightPanelOpen={rightPanelOpen}
         onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
         onInspectChain={() => {
@@ -478,6 +514,32 @@ export default function App() {
         }}
         aiSubTab={aiSubTab}
         onSelectAiSubTab={setAiSubTab}
+        enabledTabs={prefsToEnabledTabs(workspacePrefs)}
+      />
+
+      <WorkspaceWizardModal
+        open={wizardOpen}
+        initialPrefs={workspacePrefs}
+        onClose={() => {
+          saveWorkspacePrefs(workspacePrefs);
+          setWizardOpen(false);
+        }}
+        onApply={(nextPrefs) => {
+          saveWorkspacePrefs(nextPrefs);
+          setWorkspacePrefs(nextPrefs);
+          setActiveSymbol(nextPrefs.defaultSymbol);
+          setTimeframe(rangeToTimeframe(nextPrefs.defaultRange));
+          const tabs = prefsToEnabledTabs(nextPrefs);
+          if (tabs.length === 0) {
+            setRightPanelOpen(false);
+          } else {
+            if (!tabs.includes(rightTab)) {
+              setRightTab(tabs[0]!);
+            }
+            setRightPanelOpen(true);
+          }
+          setWizardOpen(false);
+        }}
       />
 
       <MacroDrawer open={macroOpen} onClose={() => setMacroOpen(false)} macro={macro} />
