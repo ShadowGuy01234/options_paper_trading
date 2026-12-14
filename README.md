@@ -1,94 +1,128 @@
-# StrikeLab — AI-Assisted NSE Options & Paper Trading Platform
+<div align="center">
 
-Microservice paper trading terminal built with **TypeScript, Node.js, Fastify, Redis 7, PostgreSQL 16, Caddy 2, and React + TradingView Lightweight Charts**, sized for an **Oracle Cloud Always Free Arm Compute Instance (`VM.Standard.A1.Flex`, `linux/arm64`, 2 OCPUs, 12 GB RAM)**.
+# StrikeLab
 
-## Architecture
-- **`caddy`** (`:80`, `:443`): Edge reverse proxy (auto-TLS via `SITE_ADDRESS`) serving the built `apps/web` SPA and forwarding `/api/*` + `/ws` to `api-gateway`.
-- **`api-gateway`** (`:4000`): Fastify HTTP + WebSocket fan-out hub, HS256 JWT auth, and `<5 ms` Redis hot-cache reads.
-- **`market-ingestor`** (`:4001`): Singleflight + circuit-breaker NSE adapter (`getGraphChart`, `option-chain-v3`, `marketStatus`), 24/7 Global Macro & Commodities loop (`Gift Nifty`, S&P 500, NASDAQ, Nikkei, Hang Seng, DAX, Brent/WTI Crude, Gold, Silver, DXY, US 10Y, USD/INR), and lazy-streamed `1x/5x/10x` Market Replay driver.
-- **`analytics-service`** (`:4002`): Multi-timeframe (`1m/5m/15m/1h/1D`) OHLCV candle builder, indicators (`EMA 9/21/50`, `RSI`, `MACD`, `BB`, `ATR`, `VWAP`), Black-Scholes-Merton Greeks + Newton-Raphson IV solver, PCR/Max Pain/OI walls, expiry + horizon breakeven solver, built-in/custom candlestick pattern scanner, and movement-triggered **Call/Put OI Shift & Floor↔Ceiling reversal detector**.
-- **`trading-engine`** (`:4003`): PostgreSQL `SELECT ... FOR UPDATE` ACID ledger, `client_order_id` idempotency, long & short option margin with spread relief, simulated Indian F&O statutory charges, and `O(1)` in-memory `Limit`/`SL`/`Bracket` tick trigger matcher.
-- **`ai-copilot`** (`:4004`): Multi-provider LLM router (`Gemini`, `OpenRouter`, `Ollama`) with deterministic quant fallback: 5m pattern & OI reversal alerts, interactive selected-range Q&A, BSM breakeven pre-trade risk check, live macro briefings, and automatic post-trade journaling.
+### Practice NSE Options Trading. Zero Risk. Real Market Flow.
 
----
+[![Platform](https://img.shields.io/badge/Markets-NIFTY%20%7C%20BANKNIFTY%20%7C%20FINNIFTY-00D09C?style=for-the-badge)](http://129.203.105.139)
+[![Mode](https://img.shields.io/badge/Modes-Live%20%26%201x--10x%20Replay-2563EB?style=for-the-badge)](http://129.203.105.139)
+[![Stack](https://img.shields.io/badge/Deploy-Oracle%20Cloud%20Always%20Free-F80000?style=for-the-badge&logo=oracle&logoColor=white)](deploy/oracle-setup.sh)
+[![CI/CD](https://img.shields.io/badge/CI%2FCD-GitHub%20Actions-2088FF?style=for-the-badge&logo=githubactions&logoColor=white)](.github/workflows/ci-cd.yml)
 
-## Local Quick Start (Docker Compose)
+**StrikeLab** is a modern options paper-trading desk for **NIFTY 50**, **BANKNIFTY**, and **FINNIFTY**. Whether you're learning how Calls and Puts move or testing strategies after market hours, StrikeLab gives you a clean, customizable workspace with real option chains, 2-year charts, market replay, and an AI trading co-pilot.
 
-1. Copy `.env.example` to `.env` and customize `APP_PASSWORD`, `JWT_SECRET`, and optional `GEMINI_API_KEY` / `OPENROUTER_API_KEY`.
-2. Start all services (includes `docker-compose.dev.yml` exposing `127.0.0.1:5433` Postgres & `127.0.0.1:6379` Redis):
-   ```bash
-   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build -d
-   ```
-3. Run DB migrations & seed the latest NSE session for Replay:
-   ```bash
-   docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile tools run --rm db-tools npm run migrate
-   docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile tools run --rm db-tools npm run seed:replay
-   docker compose -f docker-compose.yml -f docker-compose.dev.yml restart market-ingestor analytics-service ai-copilot
-   ```
-4. Open `http://localhost` and sign in with `.env` credentials (`trader` / `papertrade-dev` fallback in local dev).
-5. Optional latency & end-to-end smoke benchmark:
-   ```bash
-   docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile tools run --rm db-tools npm run benchmark
-   ```
+[Live Demo](#quick-start) · [Features](#why-strikelab) · [How It Works](#how-it-works) · [Deploy Free on OCI](#option-2-deploy-free-on-oracle-cloud-vmstandarda1flex)
+
+</div>
 
 ---
 
-## Oracle Cloud Always Free (`VM.Standard.A1.Flex`, 2 OCPU / 12 GB RAM) Deployment
+## See StrikeLab in Action
 
-### 1. Push your local commits first
-```powershell
-git push origin main
-```
+| Beginner Workspace (52W+ NIFTY Chart & Option Chain) | 2-Step Setup Wizard ("Customize Your Workspace") |
+| :---: | :---: |
+| ![StrikeLab Workspace](docs/screenshots/workspace.png) | ![StrikeLab Setup Wizard](docs/screenshots/wizard.png) |
 
-### 2. Provision the Oracle Cloud VM & Open VCN Ingress
-1. In **Oracle Cloud Console -> Compute -> Instances -> Create Instance**:
-   - **Image:** Ubuntu `22.04` or `24.04` (`aarch64` / Arm) — or Oracle Linux 8/9 (`aarch64`).
-   - **Shape:** `VM.Standard.A1.Flex` -> **2 OCPUs**, **12 GB memory** (Always Free eligible).
-   - **Networking:** Assign a Public IPv4 address.
-   - Add your SSH public key and download/save the private key.
-2. In **Networking -> Virtual Cloud Networks -> Your VCN -> Subnets -> Default Security List -> Add Ingress Rules**:
-   - Source CIDR `0.0.0.0/0`, IP Protocol `TCP`, Destination Port Range **`80`** (HTTP)
-   - Source CIDR `0.0.0.0/0`, IP Protocol `TCP`, Destination Port Range **`443`** (HTTPS — needed if you configure a domain for Caddy Let's Encrypt TLS)
+---
 
-### 3. SSH In & Run Setup
+## Why StrikeLab?
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3><img src="https://api.iconify.design/lucide/wand-2.svg?color=%232563EB" width="18" height="18" />&nbsp; Workspace That Adapts to You</h3>
+      <p>Most trading terminals overwhelm beginners with dozens of cryptic buttons. StrikeLab greets you with a <strong>2-step Setup Wizard</strong> so you only see what you need:</p>
+      <ul>
+        <li><strong>Beginner (Clean):</strong> Price chart, Option Chain, and open positions.</li>
+        <li><strong>Options Trader:</strong> Adds AI briefings, indicators, and OI shift signals.</li>
+        <li><strong>Full Terminal:</strong> Unlocks Global Macro, drawing tools, and depth.</li>
+      </ul>
+      <p><em>Change your layout anytime with one click on <strong>Customize</strong>.</em></p>
+    </td>
+    <td width="50%" valign="top">
+      <h3><img src="https://api.iconify.design/lucide/trending-up.svg?color=%2300D09C" width="18" height="18" />&nbsp; 52-Week+ to 1-Minute Charts</h3>
+      <p>Start with a <strong>2-year daily view</strong> to understand the broader market trend, then drill down into <code>1h</code>, <code>15m</code>, <code>5m</code>, or <code>1m</code> candles when you're ready to time an entry.</p>
+      <p>Includes optional EMA <code>9/21</code>, Session VWAP, Bollinger Bands, Volume, and candlestick pattern markers.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3><img src="https://api.iconify.design/lucide/layers.svg?color=%232563EB" width="18" height="18" />&nbsp; Option Chain Without Guesswork</h3>
+      <p>Click any Call or Put strike to inspect its live price, Open Interest, Implied Volatility, and Greeks—and preview your <strong>exact breakeven price</strong> right on the chart before placing a virtual order.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3><img src="https://api.iconify.design/lucide/rotate-ccw.svg?color=%2300D09C" width="18" height="18" />&nbsp; Practice After Market Hours</h3>
+      <p>No need to wait for 9:15 AM IST. Switch to <strong>Replay Mode</strong> to step through real NSE sessions at <code>1x</code>, <code>5x</code>, or <code>10x</code> speed with synchronized index candles and option chain pricing.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3><img src="https://api.iconify.design/lucide/sparkles.svg?color=%232563EB" width="18" height="18" />&nbsp; Built-In AI Co-Pilot</h3>
+      <ul>
+        <li><strong>Range Q&amp;A:</strong> Highlight any section of the chart and ask what happened.</li>
+        <li><strong>Market Briefings:</strong> Concise summaries of market structure and global cues.</li>
+        <li><strong>Auto Trade Journal:</strong> Every closed paper trade gets an automatic review.</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3><img src="https://api.iconify.design/lucide/globe-2.svg?color=%2300D09C" width="18" height="18" />&nbsp; Global Cues at a Glance</h3>
+      <p>Track Gift Nifty, S&amp;P 500, NASDAQ, Nikkei, Brent Crude, Gold, Silver, US 10Y, and USD/INR alongside Indian indices in one unified view.</p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## How It Works
+
+1. **Sign In** to your private StrikeLab desk (starts with **₹10,00,000** in virtual capital).
+2. **Pick Your View** in the Setup Wizard—choose your index (`NIFTY`, `BANKNIFTY`, or `FINNIFTY`), chart history, and only the panels you want.
+3. **Practice & Learn** with Market, Limit, Stop-Loss, and Bracket paper orders, realistic Indian F&O charges, and instant P&L tracking.
+
+---
+
+## Quick Start
+
+### Option 1: Run Locally with Docker
+
 ```bash
-ssh ubuntu@<YOUR_OCI_PUBLIC_IP>
-
 git clone https://github.com/ShadowGuy01234/options_paper_trading.git
 cd options_paper_trading
-chmod +x deploy/oracle-setup.sh
-./deploy/oracle-setup.sh
-```
-The script automatically:
-- Installs Docker Engine & Docker Compose v2 on `arm64`.
-- Opens ports `80` and `443` in Oracle's persistent `iptables` / `firewalld`.
-- Generates strong random `JWT_SECRET`, `POSTGRES_PASSWORD`, and `APP_PASSWORD` in `.env` (preserving any values you set).
-- Builds all images (`COMPOSE_PARALLEL_LIMIT=2`), starts Postgres & Redis, runs `migrate` + `seed:replay` via `db-tools`, and brings up the full production stack (with DB & Redis ports kept internal-only).
+cp .env.example .env
 
-### 4. Optional Domain HTTPS & AI Key
-Edit `.env` on the VM:
-```env
-SITE_ADDRESS=desk.yourdomain.com
-AI_PROVIDER=gemini
-AI_MODEL=gemini-2.5-flash
-GEMINI_API_KEY=your-key-here
-```
-Then apply `.env` changes without losing database volumes:
-```bash
-docker compose up -d
+# Start StrikeLab
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build -d
+
+# Initialize database & load 2Y charts + Replay session
+docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile tools run --rm db-tools npm run migrate
+docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile tools run --rm db-tools npm run seed:replay
+docker compose -f docker-compose.yml -f docker-compose.dev.yml restart market-ingestor analytics-service ai-copilot
 ```
 
-### 5. Useful Day-2 Commands on the VM
-```bash
-# View container status & memory usage
-docker compose ps
-docker stats --no-stream
+Open **http://localhost** in your browser and sign in.
 
-# Pull updates from GitHub & redeploy
-git pull origin main
-COMPOSE_PARALLEL_LIMIT=2 docker compose up --build -d
+### Option 2: Deploy Free on Oracle Cloud (`VM.Standard.A1.Flex`)
 
-# Refresh replay snapshots with latest NSE session
-docker compose --profile tools run --rm db-tools npm run seed:replay
-docker compose restart market-ingestor analytics-service ai-copilot
-```
+StrikeLab is tuned for Oracle Cloud's Always Free Arm tier (**2 OCPUs, 12 GB RAM**):
+
+1. Provision an Ubuntu `22.04` / `24.04` (`aarch64`) `VM.Standard.A1.Flex` instance and open ports **`80`** and **`443`** in your VCN Security List.
+2. SSH into your VM and run the one-command installer:
+   ```bash
+   sudo apt-get update && sudo apt-get install -y git
+   git clone https://github.com/ShadowGuy01234/options_paper_trading.git
+   cd options_paper_trading
+   chmod +x deploy/oracle-setup.sh
+   ./deploy/oracle-setup.sh
+   ```
+3. Visit `http://<YOUR_OCI_PUBLIC_IP>` (or set `SITE_ADDRESS=yourdomain.com` in `.env` for automatic HTTPS).
+
+---
+
+<details>
+<summary><strong>Developer & Configuration Reference</strong> (Environment, Tests & CI/CD)</summary>
+
+- **Key Environment Variables (`.env`)**: `APP_USERNAME`, `APP_PASSWORD`, `JWT_SECRET`, `SITE_ADDRESS`, `DEFAULT_MODE` (`REPLAY` | `LIVE`), `INITIAL_VIRTUAL_CAPITAL`, `AI_PROVIDER` (`gemini` | `openrouter` | `ollama`), `GEMINI_API_KEY`
+- **Local Checks**: `npm run typecheck`, `npm run build`, `npm test`
+- **Auto-Deploy via GitHub Actions**: Add `OCI_HOST`, `OCI_USER`, and `OCI_SSH_KEY` to repository Secrets—every push to `main` automatically tests, builds, and deploys to your Oracle VM via [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml).
+
+</details>
