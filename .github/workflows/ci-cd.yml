@@ -83,8 +83,9 @@ jobs:
             sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker" || true
           fi
 
-          echo "==> Pulling latest main..."
-          git pull --ff-only origin main
+          echo "==> Syncing latest main..."
+          git fetch origin main
+          git reset --hard origin/main
 
           echo "==> Building & restarting stack (COMPOSE_PARALLEL_LIMIT=2)..."
           COMPOSE_PARALLEL_LIMIT=2 docker compose up --build -d
