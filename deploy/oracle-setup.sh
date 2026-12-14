@@ -158,6 +158,10 @@ compose_cmd --profile tools run --rm db-tools npm run seed:replay || echo "Warni
 echo "==> Starting full paper trading stack..."
 compose_cmd up -d
 
+if [ -d "$HOME/.docker" ]; then
+  sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker" || true
+fi
+
 echo "==> Waiting briefly for /healthz check..."
 for _ in 1 2 3 4 5 6; do
   if curl -fsS http://127.0.0.1/healthz >/dev/null 2>&1; then

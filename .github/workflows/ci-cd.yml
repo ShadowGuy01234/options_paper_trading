@@ -78,6 +78,11 @@ jobs:
           RESEED_REPLAY="${1:-false}"
           cd ~/options_paper_trading
 
+          echo "==> Ensuring Docker config permissions..."
+          if [ -d "$HOME/.docker" ]; then
+            sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker" || true
+          fi
+
           echo "==> Pulling latest main..."
           git pull --ff-only origin main
 
