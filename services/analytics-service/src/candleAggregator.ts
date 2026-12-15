@@ -27,6 +27,10 @@ export class CandleAggregator {
     this.series.delete(this.key(symbol, tf));
   }
 
+  resetAll(): void {
+    this.series.clear();
+  }
+
   getSeries(symbol: string, tf: Timeframe): Candle[] {
     return this.series.get(this.key(symbol, tf)) ?? [];
   }
@@ -55,8 +59,12 @@ export class CandleAggregator {
     tsSeconds: number,
     volumeDelta: number
   ): AggregationResult {
+    const IST_OFFSET = 19800;
     const interval = TIMEFRAME_SECONDS[tf];
-    const bucketTs = Math.floor(tsSeconds / interval) * interval;
+    const bucketTs =
+      tf === '1D'
+        ? Math.floor((tsSeconds + IST_OFFSET) / 86400) * 86400 - IST_OFFSET
+        : Math.floor(tsSeconds / interval) * interval;
     const k = this.key(symbol, tf);
     const list = this.series.get(k) ?? [];
     const last = list[list.length - 1];

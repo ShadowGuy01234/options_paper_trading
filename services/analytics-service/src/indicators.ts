@@ -109,13 +109,16 @@ export function computeIndicators(candles: Candle[]): IndicatorSnapshot[] {
     macdSignal[origIdx] = macdSignalCompact[compactIdx];
   });
 
-  // Session VWAP + Bollinger Bands (20, 2)
+  // Session VWAP (IST day boundary) + O(1) rolling Bollinger Bands (20, 2)
+  const IST_OFFSET = 19800;
   let cumPv = 0;
   let cumVol = 0;
-  let prevDayKey = '';
+  let prevDayKey = -1;
+  let bbSum = 0;
+  let bbSumSq = 0;
 
   return candles.map((c, idx) => {
-    const dayKey = new Date(c.ts * 1000).toISOString().slice(0, 10);
+    const dayKey = Math.floor((c.ts + IST_OFFSET) / 86400);
     if (dayKey !== prevDayKey) {
       cumPv = 0;
       cumVol = 0;
@@ -127,11 +130,18 @@ export function computeIndicators(candles: Candle[]): IndicatorSnapshot[] {
     cumVol += vol;
     const vwap = c.vwap ?? Number((cumPv / cumVol).toFixed(2));
 
+    bbSum += c.close;
+    bbSumSq += c.close * c.close;
+    if (idx >= 20) {
+      const old = candles[idx - 20]!.close;
+      bbSum -= old;
+      bbSumSq -= old * old;
+    }
+
     let bb: IndicatorSnapshot['bb'];
     if (idx >= 19) {
-      const slice = closes.slice(idx - 19, idx + 1);
-      const mean = slice.reduce((a, b) => a + b, 0) / 20;
-      const variance = slice.reduce((a, b) => a + (b - mean) ** 2, 0) / 20;
+      const mean = bbSum / 20;
+      const variance = Math.max(0, bbSumSq / 20 - mean * mean);
       const std = Math.sqrt(variance);
       bb = {
         upper: Number((mean + 2 * std).toFixed(2)),

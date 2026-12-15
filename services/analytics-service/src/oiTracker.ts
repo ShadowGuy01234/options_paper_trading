@@ -49,6 +49,10 @@ export class OiMovementTracker {
       const u = symbol.toUpperCase();
       this.historyBySymbol.delete(u);
       this.signalsBySymbol.delete(u);
+      const prefix = `${u}:`;
+      for (const k of this.cooldownMap.keys()) {
+        if (k.startsWith(prefix)) this.cooldownMap.delete(k);
+      }
     } else {
       this.historyBySymbol.clear();
       this.cooldownMap.clear();

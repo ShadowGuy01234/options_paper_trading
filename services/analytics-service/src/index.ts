@@ -31,6 +31,13 @@ const DATABASE_URL =
 const RISK_FREE_RATE = Number(process.env.RISK_FREE_RATE ?? DEFAULT_RISK_FREE_RATE);
 const STREAM_GROUP = 'analytics_group';
 const STREAM_CONSUMER = 'analytics-1';
+const TRACKED_INDEX_SYMBOLS = new Set([
+  'NIFTY 50',
+  'NIFTY BANK',
+  'NIFTY FIN SERVICE',
+  'INDIA VIX'
+]);
+let lastReplayTsSec = 0;
 
 const WhatIfSchema = z.object({
   spot: z.number().positive(),
@@ -217,39 +224,51 @@ async function main(): Promise<void> {
       const indices = envelope.payload as IndexQuote[];
       const tsSec = Math.floor((Date.parse(envelope.sourceTimestamp) || Date.now()) / 1000);
 
+      if (envelope.mode === 'REPLAY') {
+        if (lastReplayTsSec > 0 && tsSec < lastReplayTsSec - 60) {
+          replayAggregator.resetAll();
+          oiTracker.reset();
+        }
+        lastReplayTsSec = tsSec;
+      }
+
+      const pipe = redis.pipeline();
       for (const idx of indices) {
         if (!idx.symbol || idx.last <= 0) continue;
-        const aggMap = agg.ingestTick(idx.symbol, idx.last, tsSec, 10000);
-        const chainKey = idx.symbol.startsWith('NIFTY 50')
+        const symUpper = idx.symbol.toUpperCase();
+        if (!TRACKED_INDEX_SYMBOLS.has(symUpper)) continue;
+
+        const aggMap = agg.ingestTick(symUpper, idx.last, tsSec, 10000);
+        const chainKey = symUpper.startsWith('NIFTY 50')
           ? 'NIFTY'
-          : idx.symbol.startsWith('NIFTY BANK')
+          : symUpper.startsWith('NIFTY BANK')
             ? 'BANKNIFTY'
-            : idx.symbol.startsWith('NIFTY FIN')
+            : symUpper.startsWith('NIFTY FIN')
               ? 'FINNIFTY'
-              : idx.symbol;
+              : symUpper;
         const activeChain = latestChains.get(chainKey);
 
         for (const tf of SUPPORTED_TIMEFRAMES) {
           const { updated, closedBar } = aggMap[tf];
-          const series = agg.getSeries(idx.symbol, tf);
+          const series = agg.getSeries(symUpper, tf);
           const indicators = computeIndicators(series);
           const lastInd = indicators[indicators.length - 1];
           if (lastInd?.vwap) updated.vwap = lastInd.vwap;
 
           const cachedPayload = JSON.stringify({
-            symbol: idx.symbol,
+            symbol: symUpper,
             timeframe: tf,
             candles: series,
             indicators,
             mode: envelope.mode,
             isStale: envelope.isStale
           });
-          await redis.set(REDIS_KEYS.cacheCandles(idx.symbol, tf, cacheMode), cachedPayload, 'EX', 300);
-          await redis.set(REDIS_KEYS.cacheCandles(idx.symbol, tf), cachedPayload, 'EX', 300);
+          pipe.set(REDIS_KEYS.cacheCandles(symUpper, tf, cacheMode), cachedPayload, 'EX', 300);
+          pipe.set(REDIS_KEYS.cacheCandles(symUpper, tf), cachedPayload, 'EX', 300);
 
-          await redis.publish(
+          pipe.publish(
             REDIS_KEYS.PUBSUB_CANDLES,
-            JSON.stringify({ symbol: idx.symbol, timeframe: tf, candle: updated, indicator: lastInd })
+            JSON.stringify({ symbol: symUpper, timeframe: tf, candle: updated, indicator: lastInd })
           );
 
           if (closedBar) {
@@ -279,18 +298,14 @@ async function main(): Promise<void> {
                     hit.confluenceTags
                   ]
                 );
-                await redis.publish(REDIS_KEYS.PUBSUB_PATTERNS, JSON.stringify(hit));
+                pipe.publish(REDIS_KEYS.PUBSUB_PATTERNS, JSON.stringify(hit));
               }
-              await redis.set(
-                REDIS_KEYS.cachePatterns(idx.symbol, tf),
-                JSON.stringify(hits),
-                'EX',
-                600
-              );
+              pipe.set(REDIS_KEYS.cachePatterns(symUpper, tf), JSON.stringify(hits), 'EX', 600);
             }
           }
         }
       }
+      await pipe.exec();
     } else if (envelope.type === 'CHAIN') {
       const raw = envelope.payload as RawOptionChainInput;
       const tsSec = Math.floor(Date.parse(envelope.sourceTimestamp) / 1000) || Math.floor(Date.now() / 1000);
@@ -308,15 +323,17 @@ async function main(): Promise<void> {
 
       latestChains.set(analytics.symbol, analytics);
       const serialized = JSON.stringify(analytics);
+      const pipe = redis.pipeline();
       if (analytics.expiry) {
-        await redis.set(REDIS_KEYS.cacheChain(analytics.symbol, analytics.expiry), serialized, 'EX', 120);
+        pipe.set(REDIS_KEYS.cacheChain(analytics.symbol, analytics.expiry), serialized, 'EX', 120);
       }
-      await redis.set(REDIS_KEYS.cacheChain(analytics.symbol, 'latest'), serialized, 'EX', 120);
-      await redis.set(REDIS_KEYS.cacheOiShifts(analytics.symbol), JSON.stringify(allShifts), 'EX', 600);
-      await redis.publish(REDIS_KEYS.PUBSUB_CHAIN, serialized);
+      pipe.set(REDIS_KEYS.cacheChain(analytics.symbol, 'latest'), serialized, 'EX', 120);
+      pipe.set(REDIS_KEYS.cacheOiShifts(analytics.symbol), JSON.stringify(allShifts), 'EX', 600);
+      pipe.publish(REDIS_KEYS.PUBSUB_CHAIN, serialized);
       for (const sig of newShifts) {
-        await redis.publish(REDIS_KEYS.PUBSUB_OI_SHIFTS, JSON.stringify(sig));
+        pipe.publish(REDIS_KEYS.PUBSUB_OI_SHIFTS, JSON.stringify(sig));
       }
+      await pipe.exec();
     }
   };
 
@@ -338,15 +355,23 @@ async function main(): Promise<void> {
         )) as Array<[string, Array<[string, string[]]>]> | null;
 
         if (!entries) continue;
+        const ackIds: string[] = [];
         for (const [, messages] of entries) {
           for (const [msgId, fields] of messages) {
             const rawData = fields[1];
             if (rawData) {
-              const envelope = JSON.parse(rawData) as TickEnvelope;
-              await handleEnvelope(envelope);
+              try {
+                const envelope = JSON.parse(rawData) as TickEnvelope;
+                await handleEnvelope(envelope);
+              } catch (err) {
+                app.log.warn({ msgId, err: (err as Error).message }, 'Skipping malformed/failed stream entry');
+              }
             }
-            await streamRedis.xack(REDIS_KEYS.STREAM_TICKS, STREAM_GROUP, msgId);
+            ackIds.push(msgId);
           }
+        }
+        if (ackIds.length > 0) {
+          await streamRedis.xack(REDIS_KEYS.STREAM_TICKS, STREAM_GROUP, ...ackIds);
         }
       } catch (err) {
         const msg = (err as Error).message;
@@ -388,7 +413,10 @@ async function main(): Promise<void> {
       const tf: Timeframe = SUPPORTED_TIMEFRAMES.includes(req.query.tf as Timeframe)
         ? (req.query.tf as Timeframe)
         : '5m';
-      const limit = Math.min(600, Math.max(10, Number(req.query.limit ?? 200)));
+      const rawLimit = Number(req.query.limit ?? 200);
+      const limit = Number.isFinite(rawLimit)
+        ? Math.min(600, Math.max(10, Math.trunc(rawLimit)))
+        : 200;
       const reqMode = req.query.mode === 'LIVE' ? 'LIVE' : req.query.mode === 'REPLAY' ? 'REPLAY' : activeMode;
 
       let series = getAggregator(reqMode).getSeries(symbol, tf);
@@ -516,15 +544,18 @@ async function main(): Promise<void> {
     return res.rows[0];
   });
 
-  app.delete<{ Params: { id: string } }>('/patterns/:id', async (req) => {
-    await pool.query('DELETE FROM pattern_configs WHERE id = $1', [req.params.id]);
+  app.delete<{ Params: { id: string } }>('/patterns/:id', async (req, reply) => {
+    const parsedId = z.string().uuid().safeParse(req.params.id);
+    if (!parsedId.success) return reply.status(400).send({ error: 'Invalid pattern id' });
+    await pool.query('DELETE FROM pattern_configs WHERE id = $1', [parsedId.data]);
     patternConfigs = await loadPatternConfigs(pool);
     return { deleted: true };
   });
 
   app.get<{ Querystring: { symbol?: string; tf?: string } }>('/pattern-hits', async (req) => {
     const symbol = (req.query.symbol ?? 'NIFTY 50').toUpperCase();
-    const tf = req.query.tf ?? '5m';
+    const rawTf = req.query.tf as Timeframe;
+    const tf: Timeframe = SUPPORTED_TIMEFRAMES.includes(rawTf) ? rawTf : '5m';
     const res = await pool.query(
       `SELECT h.id, h.pattern_config_id, c.name AS pattern_name, h.symbol, h.timeframe,
               EXTRACT(EPOCH FROM h.candle_ts)::bigint AS candle_ts,
