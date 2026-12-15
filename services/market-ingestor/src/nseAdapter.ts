@@ -60,6 +60,7 @@ export class NseAdapter {
   });
 
   private sessionGen = 0;
+  private readonly expiryCache = new Map<string, { expiries: string[]; expiresAtMs: number }>();
 
   private resetSession(expectedGen?: number): void {
     if (expectedGen !== undefined && expectedGen !== this.sessionGen) return;
@@ -225,10 +226,19 @@ export class NseAdapter {
 
   async fetchOptionChain(symbol: string, expiry?: string): Promise<RawOptionChainPayload> {
     const upper = symbol.toUpperCase();
-    const contractInfo = await this.getJson<{ expiryDates?: string[] }>(
-      `/api/option-chain-contract-info?symbol=${encodeURIComponent(upper)}`
-    );
-    const expiries = contractInfo.expiryDates ?? [];
+    let expiries: string[];
+    const cachedExp = this.expiryCache.get(upper);
+    if (!expiry && cachedExp && cachedExp.expiresAtMs > Date.now() && cachedExp.expiries.length > 0) {
+      expiries = cachedExp.expiries;
+    } else {
+      const contractInfo = await this.getJson<{ expiryDates?: string[] }>(
+        `/api/option-chain-contract-info?symbol=${encodeURIComponent(upper)}`
+      );
+      expiries = contractInfo.expiryDates ?? [];
+      if (expiries.length > 0) {
+        this.expiryCache.set(upper, { expiries, expiresAtMs: Date.now() + 10 * 60_000 });
+      }
+    }
     const selectedExpiry = expiry ?? expiries[0] ?? '';
 
     const endpoint = selectedExpiry

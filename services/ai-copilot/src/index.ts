@@ -50,6 +50,22 @@ async function main(): Promise<void> {
     createdAt: string;
   }> = [];
 
+  let activeAiJobs = 0;
+  const MAX_CONCURRENT_AI_JOBS = 2;
+
+  const getActiveMode = async (): Promise<TradingMode> => {
+    try {
+      const rawStatus = await redis.get(REDIS_KEYS.CACHE_REPLAY_STATUS);
+      if (rawStatus) {
+        const parsed = JSON.parse(rawStatus) as { mode?: TradingMode };
+        return parsed.mode === 'LIVE' ? 'LIVE' : 'REPLAY';
+      }
+    } catch {
+      // fallback
+    }
+    return 'REPLAY';
+  };
+
   await subRedis.subscribe(
     REDIS_KEYS.PUBSUB_PATTERNS,
     REDIS_KEYS.PUBSUB_ORDERS,
@@ -58,32 +74,39 @@ async function main(): Promise<void> {
   subRedis.on('message', async (channel, raw) => {
     try {
       if (channel === REDIS_KEYS.PUBSUB_PATTERNS) {
-        const hit = JSON.parse(raw) as PatternHit;
-        const ctx = await assembleMarketContext(redis, pool, hit.symbol, 'REPLAY');
-        const scored = await scorePatternAlert(router, hit, ctx);
+        if (activeAiJobs >= MAX_CONCURRENT_AI_JOBS) return;
+        activeAiJobs++;
+        try {
+          const hit = JSON.parse(raw) as PatternHit;
+          const activeMode = await getActiveMode();
+          const ctx = await assembleMarketContext(redis, pool, hit.symbol, activeMode);
+          const scored = await scorePatternAlert(router, hit, ctx);
 
-        await pool
-          .query(
-            `UPDATE pattern_hits SET ai_summary = $1
-             WHERE pattern_config_id = $2 AND symbol = $3 AND timeframe = $4 AND candle_ts = to_timestamp($5)`,
-            [scored.text, hit.patternConfigId, hit.symbol, hit.timeframe, hit.candleTs]
-          )
-          .catch(() => undefined);
+          await pool
+            .query(
+              `UPDATE pattern_hits SET ai_summary = $1
+               WHERE pattern_config_id = $2 AND symbol = $3 AND timeframe = $4 AND candle_ts = to_timestamp($5)`,
+              [scored.text, hit.patternConfigId, hit.symbol, hit.timeframe, hit.candleTs]
+            )
+            .catch(() => undefined);
 
-        const alertPayload = {
-          id: `${hit.patternConfigId}:${hit.candleTs}`,
-          symbol: hit.symbol,
-          timeframe: hit.timeframe,
-          patternName: hit.patternName,
-          direction: hit.direction,
-          candleTs: hit.candleTs,
-          summary: scored.text,
-          providerUsed: scored.providerUsed,
-          createdAt: new Date().toISOString()
-        };
-        recentAlerts.unshift(alertPayload);
-        if (recentAlerts.length > 50) recentAlerts.pop();
-        await redis.publish(REDIS_KEYS.PUBSUB_AI_ALERTS, JSON.stringify(alertPayload));
+          const alertPayload = {
+            id: `${hit.patternConfigId}:${hit.candleTs}`,
+            symbol: hit.symbol,
+            timeframe: hit.timeframe,
+            patternName: hit.patternName,
+            direction: hit.direction,
+            candleTs: hit.candleTs,
+            summary: scored.text,
+            providerUsed: scored.providerUsed,
+            createdAt: new Date().toISOString()
+          };
+          recentAlerts.unshift(alertPayload);
+          if (recentAlerts.length > 50) recentAlerts.pop();
+          await redis.publish(REDIS_KEYS.PUBSUB_AI_ALERTS, JSON.stringify(alertPayload));
+        } finally {
+          activeAiJobs--;
+        }
       } else if (channel === REDIS_KEYS.PUBSUB_OI_SHIFTS) {
         const sig = JSON.parse(raw) as OiShiftSignal;
         if (
