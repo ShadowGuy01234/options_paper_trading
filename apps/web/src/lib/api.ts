@@ -53,12 +53,26 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+export interface AuthUser {
+  id: string;
+  username: string;
+  email: string;
+}
+
 export const api = {
   login: (username: string, password: string) =>
-    apiFetch<{ token: string; username: string }>('/api/auth/login', {
+    apiFetch<{ token: string; username: string; user?: AuthUser }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password })
     }),
+
+  signup: (username: string, email: string, password: string) =>
+    apiFetch<{ token: string; username: string; user: AuthUser }>('/api/auth/signup', {
+      method: 'POST',
+      body: JSON.stringify({ username, email, password })
+    }),
+
+  getMe: () => apiFetch<{ user: AuthUser }>('/api/auth/me'),
 
   getIndices: () =>
     apiFetch<{ payload?: IndexQuote[]; mode?: string; sourceTimestamp?: string }>('/api/market/indices'),

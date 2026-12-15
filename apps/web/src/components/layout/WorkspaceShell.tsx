@@ -22,6 +22,7 @@ const SYMBOLS = [
 ] as const;
 
 export function WorkspaceShell({
+  username,
   activeSymbol,
   onSelectSymbol,
   indices,
@@ -43,6 +44,7 @@ export function WorkspaceShell({
   onLogout,
   children
 }: {
+  username?: string;
   activeSymbol: string;
   onSelectSymbol: (symbol: string) => void;
   indices: IndexQuote[];
@@ -299,6 +301,12 @@ export function WorkspaceShell({
           >
             {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
           </button>
+
+          {username && (
+            <span className="hidden xl:inline-flex items-center px-2 py-1 rounded-md bg-elevated border border-hairline text-xs font-mono text-ink-secondary">
+              @{username}
+            </span>
+          )}
 
           <button
             onClick={onLogout}

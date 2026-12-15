@@ -15,7 +15,14 @@ import type {
   Timeframe,
   TradingMode
 } from '@paper-trade/shared';
-import { api, clearStoredToken, connectGatewayWs, getStoredToken, setStoredToken } from './lib/api';
+import {
+  api,
+  clearStoredToken,
+  connectGatewayWs,
+  getStoredToken,
+  setStoredToken,
+  type AuthUser
+} from './lib/api';
 import { WorkspaceShell } from './components/layout/WorkspaceShell';
 import {
   RightTerminalDock,
@@ -68,9 +75,14 @@ function prefsToEnabledTabs(p: WorkspacePrefs): RightDockTab[] {
 
 export default function App() {
   const [token, setToken] = useState(getStoredToken());
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [authMode, setAuthMode] = useState<'LOGIN' | 'SIGNUP'>('LOGIN');
   const [username, setUsername] = useState('trader');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [loginErr, setLoginErr] = useState<string | null>(null);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
 
   const [theme, setTheme] = useState<ChartTheme>(() => {
     try {
@@ -205,10 +217,24 @@ export default function App() {
   loadTradingStateRef.current = loadTradingState;
 
   useEffect(() => {
-    const onUnauth = () => setToken('');
+    const onUnauth = () => {
+      setToken('');
+      setCurrentUser(null);
+    };
     window.addEventListener('pt:unauthorized', onUnauth);
     return () => window.removeEventListener('pt:unauthorized', onUnauth);
   }, []);
+
+  useEffect(() => {
+    if (!token) {
+      setCurrentUser(null);
+      return;
+    }
+    api
+      .getMe()
+      .then((res) => setCurrentUser(res.user))
+      .catch(() => undefined);
+  }, [token]);
 
   useEffect(() => {
     if (!token) return;
@@ -343,15 +369,32 @@ export default function App() {
     setActiveBreakeven(null);
   };
 
-  const handleLogin = async (e: React.FormEvent) => {
+  const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginErr(null);
+    setAuthSubmitting(true);
     try {
-      const res = await api.login(username, password);
-      setStoredToken(res.token);
-      setToken(res.token);
+      if (authMode === 'SIGNUP') {
+        if (password !== confirmPassword) {
+          setLoginErr('Passwords do not match');
+          return;
+        }
+        const res = await api.signup(username.trim(), email.trim(), password);
+        setStoredToken(res.token);
+        setCurrentUser(res.user);
+        setToken(res.token);
+      } else {
+        const res = await api.login(username.trim(), password);
+        setStoredToken(res.token);
+        if (res.user) setCurrentUser(res.user);
+        setToken(res.token);
+      }
+      setPassword('');
+      setConfirmPassword('');
     } catch (err) {
       setLoginErr((err as Error).message);
+    } finally {
+      setAuthSubmitting(false);
     }
   };
 
@@ -359,7 +402,7 @@ export default function App() {
     return (
       <div className="min-h-screen bg-canvas flex items-center justify-center p-4">
         <form
-          onSubmit={handleLogin}
+          onSubmit={handleAuthSubmit}
           className="w-full max-w-sm bg-surface border border-hairline rounded-lg p-6 space-y-4 shadow-sm"
         >
           <div className="flex items-center gap-2.5">
@@ -371,24 +414,91 @@ export default function App() {
               <p className="text-xs text-ink-secondary">Options &amp; Paper Trading Desk</p>
             </div>
           </div>
+
+          <div className="grid grid-cols-2 rounded-md bg-elevated p-0.5 border border-hairline text-xs font-medium">
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode('LOGIN');
+                setLoginErr(null);
+              }}
+              className={`py-1.5 rounded transition-colors ${
+                authMode === 'LOGIN'
+                  ? 'bg-surface text-ink-primary shadow-sm'
+                  : 'text-ink-secondary hover:text-ink-primary'
+              }`}
+            >
+              Sign In
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode('SIGNUP');
+                setLoginErr(null);
+                if (username === 'trader') setUsername('');
+              }}
+              className={`py-1.5 rounded transition-colors ${
+                authMode === 'SIGNUP'
+                  ? 'bg-surface text-ink-primary shadow-sm'
+                  : 'text-ink-secondary hover:text-ink-primary'
+              }`}
+            >
+              Create Account
+            </button>
+          </div>
+
           <div className="space-y-3 pt-1">
             <input
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="Username"
+              placeholder={authMode === 'LOGIN' ? 'Username or Email' : 'Username (letters, numbers, _)'}
+              required
+              autoComplete="username"
               className="w-full h-10 px-3 rounded-md bg-canvas border border-hairline text-sm text-ink-primary"
             />
+            {authMode === 'SIGNUP' && (
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="Email ID"
+                required
+                autoComplete="email"
+                className="w-full h-10 px-3 rounded-md bg-canvas border border-hairline text-sm text-ink-primary"
+              />
+            )}
             <input
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="Password"
+              placeholder={authMode === 'SIGNUP' ? 'Password (min 8 characters)' : 'Password'}
+              required
+              minLength={authMode === 'SIGNUP' ? 8 : 1}
+              autoComplete={authMode === 'SIGNUP' ? 'new-password' : 'current-password'}
               className="w-full h-10 px-3 rounded-md bg-canvas border border-hairline text-sm text-ink-primary"
             />
+            {authMode === 'SIGNUP' && (
+              <input
+                type="password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="Confirm Password"
+                required
+                minLength={8}
+                autoComplete="new-password"
+                className="w-full h-10 px-3 rounded-md bg-canvas border border-hairline text-sm text-ink-primary"
+              />
+            )}
           </div>
           {loginErr && <p className="text-xs text-bear-text">{loginErr}</p>}
-          <Button type="submit" variant="primary" className="w-full">
-            Enter StrikeLab
+          <Button type="submit" variant="primary" className="w-full" disabled={authSubmitting}>
+            {authSubmitting
+              ? authMode === 'SIGNUP'
+                ? 'Creating Desk...'
+                : 'Signing In...'
+              : authMode === 'SIGNUP'
+                ? 'Create ₹10,00,000 Paper Desk'
+                : 'Enter StrikeLab'}
           </Button>
         </form>
       </div>
@@ -397,6 +507,7 @@ export default function App() {
 
   return (
     <WorkspaceShell
+      username={currentUser?.username}
       activeSymbol={activeSymbol}
       onSelectSymbol={handleSelectSymbol}
       indices={indices}
@@ -435,6 +546,14 @@ export default function App() {
       onLogout={() => {
         clearStoredToken();
         setToken('');
+        setCurrentUser(null);
+        setAccount(null);
+        setOrders([]);
+        setPositions([]);
+        setExecutions([]);
+        setJournal([]);
+        setSelectedLeg(null);
+        setActiveBreakeven(null);
       }}
     >
       {/* Left/Center: Edge-to-edge TradingView Chart with Left Tool Rail & Position Hold */}
