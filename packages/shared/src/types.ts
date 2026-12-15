@@ -394,8 +394,28 @@ export const RiskCheckSchema = z.object({
   order: CreateOrderSchema
 });
 
+export const DEFAULT_LEGACY_USER_ID = '00000000-0000-0000-0000-000000000001';
+
+export interface UserProfile {
+  id: string;
+  username: string;
+  email: string;
+  createdAt?: string;
+}
+
+export const SignupSchema = z.object({
+  username: z
+    .string()
+    .trim()
+    .min(3, 'Username must be at least 3 characters')
+    .max(30, 'Username must be at most 30 characters')
+    .regex(/^[a-zA-Z0-9_]+$/, 'Username may only contain letters, numbers, and underscores'),
+  email: z.string().trim().email('Valid email address required').max(120),
+  password: z.string().min(8, 'Password must be at least 8 characters').max(128)
+});
+
 export const LoginSchema = z.object({
-  username: z.string().min(1),
+  username: z.string().trim().min(1),
   password: z.string().min(1)
 });
 
