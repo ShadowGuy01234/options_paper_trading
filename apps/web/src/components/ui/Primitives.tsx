@@ -1,5 +1,4 @@
 import type { ReactNode } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
 import { clsx } from 'clsx';
 import { X } from 'lucide-react';
 
@@ -83,43 +82,32 @@ export function Drawer({
   widthClass?: string;
   children: ReactNode;
 }) {
+  if (!open) return null;
   return (
-    <AnimatePresence>
-      {open && (
-        <div className="fixed inset-0 z-50 flex justify-end">
-          <motion.div
-            className="fixed inset-0 bg-black/55"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.15 }}
+    <div className="fixed inset-0 z-50 flex justify-end">
+      <div
+        className="fixed inset-0 bg-black/55 transition-opacity duration-150"
+        onClick={onClose}
+      />
+      <aside
+        className={clsx(
+          'relative z-10 h-full max-w-full bg-surface border-l border-hairline flex flex-col transition-transform duration-150',
+          widthClass
+        )}
+      >
+        <header className="h-12 px-4 flex items-center justify-between border-b border-hairline shrink-0">
+          <h2 className="text-sm font-semibold text-ink-primary">{title}</h2>
+          <button
             onClick={onClose}
-          />
-          <motion.aside
-            className={clsx(
-              'relative z-10 h-full max-w-full bg-surface border-l border-hairline flex flex-col',
-              widthClass
-            )}
-            initial={{ x: '100%' }}
-            animate={{ x: 0 }}
-            exit={{ x: '100%' }}
-            transition={{ duration: 0.15, ease: 'easeOut' }}
+            className="p-1.5 rounded text-ink-secondary hover:text-ink-primary hover:bg-elevated"
+            aria-label="Close panel"
           >
-            <header className="h-12 px-4 flex items-center justify-between border-b border-hairline shrink-0">
-              <h2 className="text-sm font-semibold text-ink-primary">{title}</h2>
-              <button
-                onClick={onClose}
-                className="p-1.5 rounded text-ink-secondary hover:text-ink-primary hover:bg-elevated"
-                aria-label="Close panel"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </header>
-            <div className="flex-1 overflow-y-auto p-4">{children}</div>
-          </motion.aside>
-        </div>
-      )}
-    </AnimatePresence>
+            <X className="w-4 h-4" />
+          </button>
+        </header>
+        <div className="flex-1 overflow-y-auto p-4">{children}</div>
+      </aside>
+    </div>
   );
 }
 
@@ -136,43 +124,32 @@ export function Modal({
   maxWidth?: string;
   children: ReactNode;
 }) {
+  if (!open) return null;
   return (
-    <AnimatePresence>
-      {open && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <motion.div
-            className="fixed inset-0 bg-black/65"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.15 }}
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div
+        className="fixed inset-0 bg-black/65 transition-opacity duration-150"
+        onClick={onClose}
+      />
+      <div
+        className={clsx(
+          'relative z-10 w-full bg-surface border border-hairline rounded-lg overflow-hidden transition-all duration-150',
+          maxWidth
+        )}
+      >
+        <header className="h-12 px-5 flex items-center justify-between border-b border-hairline">
+          <h2 className="text-sm font-semibold text-ink-primary">{title}</h2>
+          <button
             onClick={onClose}
-          />
-          <motion.div
-            className={clsx(
-              'relative z-10 w-full bg-surface border border-hairline rounded-lg overflow-hidden',
-              maxWidth
-            )}
-            initial={{ opacity: 0, scale: 0.98 }}
-            animate={{ opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, scale: 0.98 }}
-            transition={{ duration: 0.15 }}
+            className="p-1.5 rounded text-ink-secondary hover:text-ink-primary hover:bg-elevated"
+            aria-label="Close modal"
           >
-            <header className="h-12 px-5 flex items-center justify-between border-b border-hairline">
-              <h2 className="text-sm font-semibold text-ink-primary">{title}</h2>
-              <button
-                onClick={onClose}
-                className="p-1.5 rounded text-ink-secondary hover:text-ink-primary hover:bg-elevated"
-                aria-label="Close modal"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </header>
-            <div className="p-5 max-h-[80vh] overflow-y-auto">{children}</div>
-          </motion.div>
-        </div>
-      )}
-    </AnimatePresence>
+            <X className="w-4 h-4" />
+          </button>
+        </header>
+        <div className="p-5 max-h-[80vh] overflow-y-auto">{children}</div>
+      </div>
+    </div>
   );
 }
 

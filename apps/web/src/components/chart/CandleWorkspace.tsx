@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ColorType,
   CrosshairMode,
@@ -268,7 +268,7 @@ function themeColors(theme: ChartTheme) {
   };
 }
 
-export function CandleWorkspace({
+export const CandleWorkspace = memo(function CandleWorkspace({
   symbol,
   onSelectSymbol,
   availableSymbols = ['NIFTY 50', 'NIFTY BANK', 'NIFTY FIN SERVICE'],
@@ -335,8 +335,23 @@ export function CandleWorkspace({
 
   const candlesRef = useRef<Candle[]>(candles);
   const indicatorsRef = useRef<IndicatorSnapshot[]>(indicators);
+  const candleMapRef = useRef<Map<number, Candle>>(new Map());
+  const indMapRef = useRef<Map<number, IndicatorSnapshot>>(new Map());
+  const persistTimerRef = useRef<number | null>(null);
   candlesRef.current = candles;
   indicatorsRef.current = indicators;
+
+  useEffect(() => {
+    const cm = new Map<number, Candle>();
+    for (const c of candles) cm.set(c.ts, c);
+    candleMapRef.current = cm;
+  }, [candles]);
+
+  useEffect(() => {
+    const im = new Map<number, IndicatorSnapshot>();
+    for (const i of indicators) im.set(i.ts, i);
+    indMapRef.current = im;
+  }, [indicators]);
 
   const [symbolMenuOpen, setSymbolMenuOpen] = useState(false);
   const [indMenuOpen, setIndMenuOpen] = useState(false);
@@ -416,7 +431,13 @@ export function CandleWorkspace({
   const persistViewport = useCallback((sym: string, tf: Timeframe, range: SavedViewport) => {
     const k = `${sym}:${tf}`;
     viewportStoreRef.current[k] = range;
-    writeStoredViewports(viewportStoreRef.current);
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+    }
+    persistTimerRef.current = window.setTimeout(() => {
+      persistTimerRef.current = null;
+      writeStoredViewports(viewportStoreRef.current);
+    }, 250);
   }, []);
 
   const applyBarWindow = useCallback(
@@ -799,9 +820,9 @@ export function CandleWorkspace({
         return;
       }
       const ts = param.time;
-      const bar = candlesRef.current.find((c) => c.ts === ts);
+      const bar = candleMapRef.current.get(ts);
       if (bar) {
-        const ind = indicatorsRef.current.find((i) => i.ts === ts);
+        const ind = indMapRef.current.get(ts);
         setHoverBar({ candle: bar, ind });
       } else {
         setHoverBar(null);
@@ -2030,4 +2051,4 @@ export function CandleWorkspace({
       </footer>
     </section>
   );
-}
+});
