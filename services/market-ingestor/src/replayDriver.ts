@@ -27,6 +27,7 @@ export class ReplayDriver {
   private dbPool: pg.Pool | null = null;
   private seqIndex: Array<{ seq: number; recordedAt: string }> = [];
   private seqCursor = 0;
+  private generation = 0;
 
   getStatus(): ReplayStatus {
     return { ...this.status };
@@ -45,6 +46,7 @@ export class ReplayDriver {
   }
 
   restart(): void {
+    this.generation++;
     this.cursor = 0;
     this.seqCursor = 0;
     if (this.seqIndex.length > 0) {
@@ -60,6 +62,7 @@ export class ReplayDriver {
   }
 
   loadInMemory(sessionDate: string, rows: ReplayRow[]): void {
+    this.generation++;
     this.dbPool = null;
     this.seqIndex = [];
     this.seqCursor = 0;
@@ -72,6 +75,7 @@ export class ReplayDriver {
   }
 
   async loadFromDb(pool: pg.Pool, requestedDate?: string): Promise<void> {
+    this.generation++;
     const dateRes = requestedDate
       ? { rows: [{ session_date: requestedDate }] }
       : await pool.query<{ session_date: string }>(
@@ -157,6 +161,8 @@ export class ReplayDriver {
     if (this.seqCursor >= this.seqIndex.length) {
       this.seqCursor = 0;
     }
+    const gen = this.generation;
+    const sessionDate = this.status.sessionDate;
     const entry = this.seqIndex[this.seqCursor]!;
     this.seqCursor++;
 
@@ -165,8 +171,12 @@ export class ReplayDriver {
        FROM replay_snapshots
        WHERE session_date = $1::date AND seq = $2
        ORDER BY id ASC`,
-      [this.status.sessionDate, entry.seq]
+      [sessionDate, entry.seq]
     );
+
+    if (gen !== this.generation) {
+      return [];
+    }
 
     const nowIso = new Date().toISOString();
     this.status.currentSeq = entry.seq;

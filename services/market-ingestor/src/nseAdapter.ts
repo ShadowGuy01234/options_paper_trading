@@ -59,7 +59,11 @@ export class NseAdapter {
     maxBackoffMs: 60000
   });
 
-  private resetSession(): void {
+  private sessionGen = 0;
+
+  private resetSession(expectedGen?: number): void {
+    if (expectedGen !== undefined && expectedGen !== this.sessionGen) return;
+    this.sessionGen++;
     this.cookies = '';
     this.cookieExpiryMs = 0;
     this.cookieUses = 0;
@@ -89,26 +93,31 @@ export class NseAdapter {
     const expired =
       force || this.cookies === '' || this.cookieUses > 10 || this.cookieExpiryMs <= Date.now();
     if (expired) {
-      this.userAgent = new UserAgent({ deviceCategory: 'desktop' }).toString();
-      try {
-        await this.client.get(`${this.baseUrl}/`, {
-          headers: {
-            'User-Agent': this.userAgent,
-            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9'
+      await this.coalescer.run('nse:session', async () => {
+        const stillExpired =
+          force || this.cookies === '' || this.cookieUses > 10 || this.cookieExpiryMs <= Date.now();
+        if (!stillExpired) return;
+        this.userAgent = new UserAgent({ deviceCategory: 'desktop' }).toString();
+        try {
+          await this.client.get(`${this.baseUrl}/`, {
+            headers: {
+              'User-Agent': this.userAgent,
+              Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              'Accept-Language': 'en-US,en;q=0.9'
+            }
+          });
+        } catch (err) {
+          if (axios.isAxiosError(err) && [403, 502, 503].includes(err.response?.status ?? 0)) {
+            await this.bootstrapViaFetch().catch(() => undefined);
+          } else {
+            throw err;
           }
-        });
-      } catch (err) {
-        if (axios.isAxiosError(err) && [403, 502, 503].includes(err.response?.status ?? 0)) {
-          await this.bootstrapViaFetch().catch(() => undefined);
-        } else {
-          throw err;
         }
-      }
-      const comCookies = await this.jar.getCookieString(this.baseUrl);
-      this.cookies = comCookies || (await this.jar.getCookieString('https://www.nseindia.in'));
-      this.cookieUses = 0;
-      this.cookieExpiryMs = Date.now() + 60_000;
+        const comCookies = await this.jar.getCookieString(this.baseUrl);
+        this.cookies = comCookies || (await this.jar.getCookieString('https://www.nseindia.in'));
+        this.cookieUses = 0;
+        this.cookieExpiryMs = Date.now() + 60_000;
+      });
     }
     this.cookieUses++;
     return this.cookies;
@@ -127,6 +136,7 @@ export class NseAdapter {
       let lastErr: unknown;
       try {
         for (let attempt = 0; attempt < 2; attempt++) {
+          const genBefore = this.sessionGen;
           try {
             await this.ensureSession(attempt > 0);
             const res = await this.client.get(`${this.baseUrl}${endpoint}`, {
@@ -144,7 +154,7 @@ export class NseAdapter {
           } catch (err) {
             lastErr = err;
             if (axios.isAxiosError(err) && (err.response?.status === 401 || err.response?.status === 403)) {
-              this.resetSession();
+              this.resetSession(genBefore);
               continue;
             }
             break;

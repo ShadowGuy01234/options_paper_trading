@@ -61,6 +61,13 @@ async function main(): Promise<void> {
   let lastLiveRecordMs = 0;
   let metricsCount = 0;
 
+  const seqRes = await pool
+    .query<{ next_seq: number }>(
+      `SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM replay_snapshots WHERE session_date = CURRENT_DATE`
+    )
+    .catch(() => ({ rows: [{ next_seq: 1 }] }));
+  liveSeq = Number(seqRes.rows[0]?.next_seq ?? 1);
+
   await replay.loadFromDb(pool).catch((err) => {
     app.log.warn({ err }, 'No initial replay snapshots loaded yet');
   });
@@ -99,6 +106,9 @@ async function main(): Promise<void> {
     }
     const { mode, action, speed, sessionDate } = parsed.data;
     if (sessionDate) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(sessionDate)) {
+        return reply.status(400).send({ error: 'sessionDate must be YYYY-MM-DD' });
+      }
       await replay.loadFromDb(pool, sessionDate);
     }
     if (mode) {
@@ -189,9 +199,12 @@ async function main(): Promise<void> {
         metricsCount++;
 
         const chainPayloads: Array<{ sym: string; data: unknown }> = [];
-        for (const sym of SUBSCRIBED_CHAINS) {
-          try {
-            const chain = await nse.fetchOptionChain(sym);
+        const chainResults = await Promise.allSettled(
+          SUBSCRIBED_CHAINS.map(async (sym) => ({ sym, chain: await nse.fetchOptionChain(sym) }))
+        );
+        for (const r of chainResults) {
+          if (r.status === 'fulfilled') {
+            const { sym, chain } = r.value;
             const env: TickEnvelope = {
               type: 'CHAIN',
               symbol: sym,
@@ -204,8 +217,8 @@ async function main(): Promise<void> {
             await publishEnvelope(redis, env);
             chainPayloads.push({ sym, data: chain });
             metricsCount++;
-          } catch (err) {
-            app.log.warn({ sym, err: (err as Error).message }, 'Chain fetch failed');
+          } else {
+            app.log.warn({ err: (r.reason as Error)?.message ?? String(r.reason) }, 'Chain fetch failed');
           }
         }
 
@@ -252,7 +265,8 @@ async function main(): Promise<void> {
     }
   };
 
-  // 24/7 Macro & Gift Nifty Loop
+  // 24/7 Macro & Gift Nifty Loop (non-overlapping)
+  let macroTimer: NodeJS.Timeout | null = null;
   const runMacroLoop = async (): Promise<void> => {
     try {
       const macro = await macroPoller.fetchMacroSnapshot(nse);
@@ -268,18 +282,19 @@ async function main(): Promise<void> {
       await publishEnvelope(redis, env);
     } catch (err) {
       app.log.warn({ err: (err as Error).message }, 'Macro poll failed');
+    } finally {
+      macroTimer = setTimeout(runMacroLoop, MACRO_POLL_INTERVAL_MS);
     }
   };
 
   await app.listen({ port: PORT, host: '0.0.0.0' });
   void backfillLatestNse();
   void runMacroLoop();
-  const macroTimer = setInterval(runMacroLoop, MACRO_POLL_INTERVAL_MS);
   tickTimer = setTimeout(runTickLoop, 200);
 
   const shutdown = async () => {
     if (tickTimer) clearTimeout(tickTimer);
-    clearInterval(macroTimer);
+    if (macroTimer) clearTimeout(macroTimer);
     await app.close();
     redis.disconnect();
     await pool.end();

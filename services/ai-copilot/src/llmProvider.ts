@@ -52,8 +52,8 @@ export class LlmRouter {
           usedFallback: false
         };
       }
-    } catch {
-      // Gracefully fall back to deterministic quant engine below
+    } catch (err) {
+      console.warn('[ai-copilot] LLM provider failed, using quant fallback:', (err as Error).message);
     }
 
     return {
@@ -71,11 +71,14 @@ export class LlmRouter {
       if (!this.config.geminiApiKey) throw new Error('GEMINI_API_KEY missing');
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
         this.config.model
-      )}:generateContent?key=${encodeURIComponent(this.config.geminiApiKey)}`;
+      )}:generateContent`;
       const res = await fetch(url, {
         method: 'POST',
         signal,
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': this.config.geminiApiKey
+        },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents: [{ role: 'user', parts: [{ text: userPrompt }] }],

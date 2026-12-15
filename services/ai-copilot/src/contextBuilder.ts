@@ -157,7 +157,8 @@ export async function fetchRangeCandles(
      FROM candles
      WHERE symbol = $1 AND timeframe = $2
        AND ts >= to_timestamp($3) AND ts <= to_timestamp($4)
-     ORDER BY ts ASC`,
+     ORDER BY ts ASC
+     LIMIT 1000`,
     [upper, timeframe, fromTs, toTs]
   );
 
