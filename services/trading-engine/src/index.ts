@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import Fastify from 'fastify';
 import { Redis } from 'ioredis';
 import pg from 'pg';
@@ -14,6 +15,7 @@ import { LedgerService, TradingError } from './ledgerService.js';
 
 const PORT = Number(process.env.PORT ?? 4003);
 const REDIS_URL = process.env.REDIS_URL ?? 'redis://localhost:6379';
+const INTERNAL_SERVICE_TOKEN = process.env.INTERNAL_SERVICE_TOKEN ?? '';
 const DATABASE_URL =
   process.env.DATABASE_URL ?? 'postgres://paper_trade:paper_trade_secret@localhost:5432/paper_trade';
 const STREAM_GROUP = 'trading_group';
@@ -141,6 +143,18 @@ async function main(): Promise<void> {
     }
     app.log.error({ err: error }, 'Unhandled trading-engine error');
     return reply.status(500).send({ error: 'Internal server error' });
+  });
+
+  app.addHook('preHandler', async (req, reply) => {
+    if (!INTERNAL_SERVICE_TOKEN) return;
+    const url = req.url.split('?')[0] ?? '';
+    if (url === '/healthz' || url === '/readyz' || url === '/metrics') return;
+    const provided = String(req.headers['x-internal-token'] ?? '');
+    const a = crypto.createHash('sha256').update(provided).digest();
+    const b = crypto.createHash('sha256').update(INTERNAL_SERVICE_TOKEN).digest();
+    if (!crypto.timingSafeEqual(a, b)) {
+      return reply.status(401).send({ error: 'Unauthorized internal request' });
+    }
   });
 
   app.get('/healthz', async () => ({ ok: true, service: 'trading-engine' }));

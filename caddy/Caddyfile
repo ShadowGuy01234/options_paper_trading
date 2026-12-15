@@ -1,6 +1,14 @@
 {$SITE_ADDRESS::80} {
 	encode zstd gzip
 
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
 	handle /api/* {
 		reverse_proxy api-gateway:4000
 	}

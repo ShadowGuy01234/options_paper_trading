@@ -1,5 +1,8 @@
 name: CI & Deploy to Oracle Cloud
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]

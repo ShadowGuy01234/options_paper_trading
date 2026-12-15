@@ -34,6 +34,15 @@ export function verifyJwt(token: string, secret: string): TokenPayload | null {
   const [header, payload, sig] = parts;
   if (!header || !payload || !sig) return null;
 
+  try {
+    const hdr = JSON.parse(base64UrlDecode(header)) as { alg?: unknown; typ?: unknown };
+    if (hdr.alg !== 'HS256' || (hdr.typ !== undefined && hdr.typ !== 'JWT')) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
   const expected = base64UrlEncode(
     crypto.createHmac('sha256', secret).update(`${header}.${payload}`).digest()
   );
@@ -45,19 +54,24 @@ export function verifyJwt(token: string, secret: string): TokenPayload | null {
   }
 
   try {
-    const parsed = JSON.parse(base64UrlDecode(payload)) as TokenPayload;
-    if (!parsed.exp || parsed.exp < Math.floor(Date.now() / 1000)) {
+    const parsed = JSON.parse(base64UrlDecode(payload)) as Partial<TokenPayload>;
+    if (
+      typeof parsed.sub !== 'string' ||
+      !parsed.sub ||
+      typeof parsed.exp !== 'number' ||
+      !Number.isFinite(parsed.exp) ||
+      parsed.exp < Math.floor(Date.now() / 1000)
+    ) {
       return null;
     }
-    return parsed;
+    return parsed as TokenPayload;
   } catch {
     return null;
   }
 }
 
 export function constantTimeEquals(a: string, b: string): boolean {
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
 }

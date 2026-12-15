@@ -5,6 +5,7 @@ import type { Redis } from 'ioredis';
 import {
   LoginSchema,
   REDIS_KEYS,
+  SUPPORTED_TIMEFRAMES,
   type CandleSeriesResponse,
   type Timeframe
 } from '@paper-trade/shared';
@@ -14,6 +15,7 @@ export interface GatewayConfig {
   appUsername: string;
   appPassword: string;
   jwtSecret: string;
+  internalServiceToken?: string;
   marketIngestorUrl: string;
   analyticsUrl: string;
   tradingEngineUrl: string;
@@ -29,29 +31,63 @@ export interface GatewayDeps {
 
 interface WsClient {
   send: (msg: string) => void;
-  readyState: number;
+  isOpen: () => boolean;
   subscriptions: Set<string>;
+}
+
+const ALLOWED_WS_CHANNELS = new Set([
+  'indices',
+  'macro',
+  'patterns',
+  'orders',
+  'ai_alerts',
+  'chain',
+  'candles',
+  'oi_shifts',
+  '*'
+]);
+
+const MAX_WS_CLIENTS = 100;
+const LOGIN_RATE_WINDOW_MS = 60_000;
+const LOGIN_RATE_MAX = 15;
+
+function safeJsonParse<T>(raw: string): T | null {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
 }
 
 export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
   const app = Fastify({ logger: false });
   const doFetch = deps.fetcher ?? fetch;
 
+  const LATENCY_CAP = 500;
   const metrics = {
     requestsTotal: 0,
     cacheHits: 0,
     cacheMisses: 0,
-    latenciesMs: [] as number[]
+    latenciesMs: new Array<number>(LATENCY_CAP).fill(0),
+    latencyCount: 0,
+    latencyCursor: 0
   };
   const wsClients = new Set<WsClient>();
+  const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
   app.register(websocket);
 
   // Latency + Request-Id tracking
-  app.addHook('onRequest', async (req) => {
+  app.addHook('onRequest', async (req, reply) => {
     (req as { startHr?: bigint }).startHr = process.hrtime.bigint();
     if (!req.headers['x-request-id']) {
       req.headers['x-request-id'] = crypto.randomUUID();
+    }
+    if (req.method === 'OPTIONS') {
+      reply
+        .header('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS')
+        .header('Access-Control-Allow-Headers', 'Authorization,Content-Type,X-Request-Id');
+      return reply.status(204).send();
     }
   });
 
@@ -60,14 +96,16 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
     if (start) {
       const ms = Number(process.hrtime.bigint() - start) / 1_000_000;
       metrics.requestsTotal++;
-      metrics.latenciesMs.push(ms);
-      if (metrics.latenciesMs.length > 500) metrics.latenciesMs.shift();
+      metrics.latenciesMs[metrics.latencyCursor] = ms;
+      metrics.latencyCursor = (metrics.latencyCursor + 1) % LATENCY_CAP;
+      if (metrics.latencyCount < LATENCY_CAP) metrics.latencyCount++;
       reply.header('x-response-time-ms', ms.toFixed(2));
     }
   });
 
-  // Auth enforcement on /api/* (except /api/auth/login)
+  // Auth enforcement on /api/* (except /api/auth/login and OPTIONS)
   app.addHook('preHandler', async (req, reply) => {
+    if (req.method === 'OPTIONS') return;
     const url = req.url.split('?')[0] ?? '';
     if (!url.startsWith('/api/') || url === '/api/auth/login') return;
 
@@ -83,23 +121,30 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
     path: string,
     opts: { method?: string; body?: unknown; timeoutMs: number; requestId?: string }
   ): Promise<{ status: number; data: unknown }> {
-    const res = await doFetch(`${baseUrl}${path}`, {
-      method: opts.method ?? 'GET',
-      signal: AbortSignal.timeout(opts.timeoutMs),
-      headers: {
-        ...(opts.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-        ...(opts.requestId ? { 'X-Request-Id': opts.requestId } : {})
-      },
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined
-    });
-    const text = await res.text();
-    let data: unknown = text;
     try {
-      data = text ? JSON.parse(text) : {};
+      const res = await doFetch(`${baseUrl}${path}`, {
+        method: opts.method ?? 'GET',
+        signal: AbortSignal.timeout(opts.timeoutMs),
+        headers: {
+          ...(opts.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          ...(opts.requestId ? { 'X-Request-Id': opts.requestId } : {}),
+          ...(deps.config.internalServiceToken
+            ? { 'X-Internal-Token': deps.config.internalServiceToken }
+            : {})
+        },
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined
+      });
+      const text = await res.text();
+      let data: unknown = text;
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        data = { raw: text };
+      }
+      return { status: res.status, data };
     } catch {
-      data = { raw: text };
+      return { status: 502, data: { error: 'Upstream service unavailable' } };
     }
-    return { status: res.status, data };
   }
 
   // Health, Ready & Metrics
@@ -108,15 +153,15 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
     try {
       await deps.redis.ping();
       return { ok: true };
-    } catch (err) {
-      return reply.status(503).send({ ok: false, error: (err as Error).message });
+    } catch {
+      return reply.status(503).send({ ok: false, error: 'Redis unavailable' });
     }
   });
 
   app.get('/metrics', async () => {
-    const sorted = [...metrics.latenciesMs].sort((a, b) => a - b);
-    const p50 = sorted.length ? sorted[Math.floor(sorted.length * 0.5)]! : 0;
-    const p95 = sorted.length ? sorted[Math.floor(sorted.length * 0.95)]! : 0;
+    const slice = metrics.latenciesMs.slice(0, metrics.latencyCount).sort((a, b) => a - b);
+    const p50 = slice.length ? slice[Math.floor(slice.length * 0.5)]! : 0;
+    const p95 = slice.length ? slice[Math.floor(slice.length * 0.95)]! : 0;
     return {
       service: 'api-gateway',
       requestsTotal: metrics.requestsTotal,
@@ -127,8 +172,21 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
     };
   });
 
-  // Auth
+  // Auth (rate-limited per IP)
   app.post('/api/auth/login', async (req, reply) => {
+    const now = Date.now();
+    const ip = req.ip || 'unknown';
+    const rec = loginAttempts.get(ip);
+    if (rec && rec.resetAt > now) {
+      if (rec.count >= LOGIN_RATE_MAX) {
+        return reply.status(429).send({ error: 'Too many login attempts. Try again shortly.' });
+      }
+      rec.count++;
+    } else {
+      if (loginAttempts.size > 1000) loginAttempts.clear();
+      loginAttempts.set(ip, { count: 1, resetAt: now + LOGIN_RATE_WINDOW_MS });
+    }
+
     const parsed = LoginSchema.safeParse(req.body);
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() });
     const okUser = constantTimeEquals(parsed.data.username, deps.config.appUsername);
@@ -136,6 +194,7 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
     if (!okUser || !okPass) {
       return reply.status(401).send({ error: 'Invalid credentials' });
     }
+    loginAttempts.delete(ip);
     const token = signJwt(parsed.data.username, deps.config.jwtSecret);
     return { token, username: parsed.data.username };
   });
@@ -143,10 +202,11 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
   // Market & Replay Hot Reads (<5ms Redis path)
   app.get('/api/market/indices', async (_req, reply) => {
     const cached = await deps.redis.get(REDIS_KEYS.CACHE_INDICES);
-    if (cached) {
+    const parsed = cached ? safeJsonParse(cached) : null;
+    if (parsed) {
       metrics.cacheHits++;
       reply.header('x-cache', 'HIT');
-      return JSON.parse(cached);
+      return parsed;
     }
     metrics.cacheMisses++;
     return reply.status(503).send({ error: 'Indices warming up' });
@@ -154,10 +214,11 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
 
   app.get('/api/market/macro', async (_req, reply) => {
     const cached = await deps.redis.get(REDIS_KEYS.CACHE_MACRO);
-    if (cached) {
+    const parsed = cached ? safeJsonParse(cached) : null;
+    if (parsed) {
       metrics.cacheHits++;
       reply.header('x-cache', 'HIT');
-      return JSON.parse(cached);
+      return parsed;
     }
     metrics.cacheMisses++;
     return reply.status(503).send({ error: 'Macro feed warming up' });
@@ -165,10 +226,11 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
 
   app.get('/api/market/replay/status', async (req, reply) => {
     const cached = await deps.redis.get(REDIS_KEYS.CACHE_REPLAY_STATUS);
-    if (cached) {
+    const parsed = cached ? safeJsonParse(cached) : null;
+    if (parsed) {
       metrics.cacheHits++;
       reply.header('x-cache', 'HIT');
-      return JSON.parse(cached);
+      return parsed;
     }
     metrics.cacheMisses++;
     const res = await forwardJson(deps.config.marketIngestorUrl, '/replay/status', {
@@ -193,15 +255,17 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
     '/api/analytics/candles',
     async (req, reply) => {
       const symbol = (req.query.symbol ?? 'NIFTY 50').toUpperCase();
-      const tf = (req.query.tf ?? '5m') as Timeframe;
-      const limit = Math.min(600, Math.max(10, Number(req.query.limit ?? 200)));
+      const rawTf = (req.query.tf ?? '5m') as Timeframe;
+      const tf: Timeframe = SUPPORTED_TIMEFRAMES.includes(rawTf) ? rawTf : '5m';
+      const rawLimit = Number(req.query.limit ?? 200);
+      const limit = Number.isFinite(rawLimit) ? Math.min(600, Math.max(10, Math.trunc(rawLimit))) : 200;
       const mode = req.query.mode === 'LIVE' ? 'LIVE' : req.query.mode === 'REPLAY' ? 'REPLAY' : undefined;
 
       const cached = await deps.redis.get(REDIS_KEYS.cacheCandles(symbol, tf, mode));
-      if (cached) {
+      const parsed = cached ? safeJsonParse<CandleSeriesResponse>(cached) : null;
+      if (parsed) {
         metrics.cacheHits++;
         reply.header('x-cache', 'HIT');
-        const parsed = JSON.parse(cached) as CandleSeriesResponse;
         return {
           ...parsed,
           candles: parsed.candles.slice(-limit),
@@ -224,10 +288,11 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
       const symbol = req.params.symbol.toUpperCase();
       const expiry = req.query.expiry ?? 'latest';
       const cached = await deps.redis.get(REDIS_KEYS.cacheChain(symbol, expiry));
-      if (cached) {
+      const parsed = cached ? safeJsonParse(cached) : null;
+      if (parsed) {
         metrics.cacheHits++;
         reply.header('x-cache', 'HIT');
-        return JSON.parse(cached);
+        return parsed;
       }
       metrics.cacheMisses++;
       const res = await forwardJson(
@@ -244,10 +309,11 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
     async (req, reply) => {
       const symbol = req.params.symbol.toUpperCase();
       const cached = await deps.redis.get(REDIS_KEYS.cacheOiShifts(symbol));
-      if (cached) {
+      const parsed = cached ? safeJsonParse(cached) : null;
+      if (parsed) {
         metrics.cacheHits++;
         reply.header('x-cache', 'HIT');
-        return JSON.parse(cached);
+        return parsed;
       }
       metrics.cacheMisses++;
       const res = await forwardJson(
@@ -425,6 +491,10 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
   // WebSocket Fan-Out Hub
   app.register(async (wsApp) => {
     wsApp.get('/ws', { websocket: true }, (socket, req) => {
+      if (wsClients.size >= MAX_WS_CLIENTS) {
+        socket.close(4008, 'Too many connections');
+        return;
+      }
       const urlObj = new URL(req.url, 'http://localhost');
       const token = urlObj.searchParams.get('token') ?? '';
       if (!verifyJwt(token, deps.config.jwtSecret)) {
@@ -434,7 +504,7 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
 
       const client: WsClient = {
         send: (msg: string) => socket.send(msg),
-        readyState: socket.readyState,
+        isOpen: () => socket.readyState === 1,
         subscriptions: new Set([
           'indices',
           'macro',
@@ -452,18 +522,25 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
         try {
           const msg = JSON.parse(raw.toString()) as {
             action?: string;
-            channels?: string[];
+            channels?: unknown;
             pingTs?: number;
           };
-          if (msg.pingTs) {
+          if (typeof msg.pingTs === 'number' && Number.isFinite(msg.pingTs)) {
             socket.send(JSON.stringify({ type: 'pong', pingTs: msg.pingTs, serverTs: Date.now() }));
           }
           if (msg.action === 'subscribe' && Array.isArray(msg.channels)) {
-            client.subscriptions = new Set(msg.channels);
+            const valid = msg.channels
+              .filter((c): c is string => typeof c === 'string' && ALLOWED_WS_CHANNELS.has(c))
+              .slice(0, 16);
+            client.subscriptions = new Set(valid);
           }
         } catch {
           // Ignore malformed client frames
         }
+      });
+
+      socket.on('error', () => {
+        wsClients.delete(client);
       });
 
       socket.on('close', () => {
@@ -486,13 +563,17 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
     ];
     void deps.subRedis.subscribe(...channels);
     deps.subRedis.on('message', (channel: string, raw: string) => {
+      if (wsClients.size === 0) return;
+      const parsed = safeJsonParse(raw);
+      if (parsed === null) return;
       const eventType = channel.replace('pubsub:', '');
-      const frame = JSON.stringify({ type: eventType, data: JSON.parse(raw) });
+      const frame = JSON.stringify({ type: eventType, data: parsed });
       for (const client of wsClients) {
-        if (
-          client.subscriptions.has(eventType) ||
-          client.subscriptions.has('*')
-        ) {
+        if (!client.isOpen()) {
+          wsClients.delete(client);
+          continue;
+        }
+        if (client.subscriptions.has(eventType) || client.subscriptions.has('*')) {
           try {
             client.send(frame);
           } catch {
