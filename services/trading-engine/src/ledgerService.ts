@@ -4,6 +4,7 @@ import type { Redis } from 'ioredis';
 import {
   calculateExecutionCharges,
   calculateRequiredMargin,
+  DEFAULT_LEGACY_USER_ID,
   getLotSize,
   parseExpiryTimestampMs,
   REDIS_KEYS,
@@ -46,6 +47,7 @@ export interface ClosedTradeSummary {
 
 export interface OrderEventPayload {
   eventType: 'ORDER_OPENED' | 'ORDER_FILLED' | 'ORDER_CANCELLED' | 'POSITION_CLOSED' | 'ACCOUNT_RESET';
+  userId?: string;
   mode: TradingMode;
   order?: Order;
   position?: Position | null;
@@ -55,6 +57,7 @@ export interface OrderEventPayload {
 
 interface AccountRow {
   id: string;
+  user_id?: string;
   mode: TradingMode;
   initial_capital: string;
   cash_balance: string;
@@ -293,19 +296,26 @@ export class LedgerService {
     }
   }
 
-  async getAccount(mode: TradingMode): Promise<Account> {
-    const res = await this.pool.query<AccountRow>('SELECT * FROM accounts WHERE mode = $1', [mode]);
+  async getAccount(mode: TradingMode, userId = DEFAULT_LEGACY_USER_ID): Promise<Account> {
+    const res = await this.pool.query<AccountRow>(
+      'SELECT * FROM accounts WHERE mode = $1 AND user_id = $2',
+      [mode, userId]
+    );
     if (!res.rows[0]) throw new TradingError(404, `Account not found for mode ${mode}`);
     return mapAccount(res.rows[0]);
   }
 
-  async resetAccount(mode: TradingMode, initialCapital = 1_000_000): Promise<Account> {
+  async resetAccount(
+    mode: TradingMode,
+    initialCapital = 1_000_000,
+    userId = DEFAULT_LEGACY_USER_ID
+  ): Promise<Account> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       const accRes = await client.query<AccountRow>(
-        'SELECT * FROM accounts WHERE mode = $1 FOR UPDATE',
-        [mode]
+        'SELECT * FROM accounts WHERE mode = $1 AND user_id = $2 FOR UPDATE',
+        [mode, userId]
       );
       const acc = accRes.rows[0];
       if (!acc) throw new TradingError(404, `Account not found for mode ${mode}`);
@@ -336,7 +346,7 @@ export class LedgerService {
         this.triggerIndex.remove(o.instrument_key, o.id);
       }
       const mapped = mapAccount(updated.rows[0]!);
-      await this.publishEvent({ eventType: 'ACCOUNT_RESET', mode, account: mapped });
+      await this.publishEvent({ eventType: 'ACCOUNT_RESET', userId, mode, account: mapped });
       return mapped;
     } catch (err) {
       await client.query('ROLLBACK');
@@ -346,30 +356,37 @@ export class LedgerService {
     }
   }
 
-  async listOrders(mode: TradingMode): Promise<Order[]> {
+  async listOrders(mode: TradingMode, userId = DEFAULT_LEGACY_USER_ID): Promise<Order[]> {
     const res = await this.pool.query<OrderRow>(
-      'SELECT * FROM orders WHERE mode = $1 ORDER BY created_at DESC LIMIT 200',
-      [mode]
+      `SELECT o.* FROM orders o
+       JOIN accounts a ON a.id = o.account_id
+       WHERE o.mode = $1 AND a.user_id = $2
+       ORDER BY o.created_at DESC
+       LIMIT 200`,
+      [mode, userId]
     );
     return res.rows.map(mapOrder);
   }
 
-  async listPositions(mode: TradingMode): Promise<Position[]> {
+  async listPositions(mode: TradingMode, userId = DEFAULT_LEGACY_USER_ID): Promise<Position[]> {
     const res = await this.pool.query<PositionRow>(
-      'SELECT * FROM positions WHERE mode = $1 AND net_qty <> 0 ORDER BY updated_at DESC',
-      [mode]
+      `SELECT p.* FROM positions p
+       JOIN accounts a ON a.id = p.account_id
+       WHERE p.mode = $1 AND a.user_id = $2 AND p.net_qty <> 0
+       ORDER BY p.updated_at DESC`,
+      [mode, userId]
     );
     return res.rows.map(mapPosition);
   }
 
-  async listExecutions(mode: TradingMode): Promise<unknown[]> {
+  async listExecutions(mode: TradingMode, userId = DEFAULT_LEGACY_USER_ID): Promise<unknown[]> {
     const res = await this.pool.query(
       `SELECT e.* FROM executions e
        JOIN accounts a ON a.id = e.account_id
-       WHERE a.mode = $1
+       WHERE a.mode = $1 AND a.user_id = $2
        ORDER BY e.executed_at DESC
        LIMIT 200`,
-      [mode]
+      [mode, userId]
     );
     return res.rows;
   }
@@ -629,7 +646,10 @@ export class LedgerService {
     };
   }
 
-  async placeOrder(input: CreateOrderInput): Promise<{ order: Order; account: Account }> {
+  async placeOrder(
+    input: CreateOrderInput,
+    userId = DEFAULT_LEGACY_USER_ID
+  ): Promise<{ order: Order; account: Account }> {
     const lotSize = getLotSize(input.underlying);
     if (input.qty % lotSize !== 0) {
       throw new TradingError(
@@ -653,11 +673,13 @@ export class LedgerService {
     }
 
     const existing = await this.pool.query<OrderRow>(
-      'SELECT * FROM orders WHERE client_order_id = $1',
-      [input.clientOrderId]
+      `SELECT o.* FROM orders o
+       JOIN accounts a ON a.id = o.account_id
+       WHERE o.client_order_id = $1 AND a.user_id = $2`,
+      [input.clientOrderId, userId]
     );
     if (existing.rows[0]) {
-      const account = await this.getAccount(input.mode);
+      const account = await this.getAccount(input.mode, userId);
       return { order: mapOrder(existing.rows[0]), account };
     }
 
@@ -668,16 +690,16 @@ export class LedgerService {
     try {
       await client.query('BEGIN');
       const accRes = await client.query<AccountRow>(
-        'SELECT * FROM accounts WHERE mode = $1 FOR UPDATE',
-        [input.mode]
+        'SELECT * FROM accounts WHERE mode = $1 AND user_id = $2 FOR UPDATE',
+        [input.mode, userId]
       );
       const acc = accRes.rows[0];
       if (!acc) throw new TradingError(404, `Account not found for mode ${input.mode}`);
 
       // Recheck idempotency inside lock
       const dupCheck = await client.query<OrderRow>(
-        'SELECT * FROM orders WHERE client_order_id = $1',
-        [input.clientOrderId]
+        'SELECT * FROM orders WHERE client_order_id = $1 AND account_id = $2',
+        [input.clientOrderId, acc.id]
       );
       if (dupCheck.rows[0]) {
         await client.query('COMMIT');
@@ -718,6 +740,7 @@ export class LedgerService {
         result.applyTriggers();
         await this.publishEvent({
           eventType: result.closedTrade ? 'POSITION_CLOSED' : 'ORDER_FILLED',
+          userId: acc.user_id ?? userId,
           mode: input.mode,
           order: result.order,
           position: result.position,
@@ -744,6 +767,7 @@ export class LedgerService {
       const account = mapAccount(acc);
       await this.publishEvent({
         eventType: 'ORDER_OPENED',
+        userId: acc.user_id ?? userId,
         mode: input.mode,
         order: mappedOrder,
         account
@@ -757,13 +781,16 @@ export class LedgerService {
     }
   }
 
-  async cancelOrder(orderId: string): Promise<Order> {
+  async cancelOrder(orderId: string, userId = DEFAULT_LEGACY_USER_ID): Promise<Order> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       const res = await client.query<OrderRow>(
-        'SELECT * FROM orders WHERE id = $1 FOR UPDATE',
-        [orderId]
+        `SELECT o.* FROM orders o
+         JOIN accounts a ON a.id = o.account_id
+         WHERE o.id = $1 AND a.user_id = $2
+         FOR UPDATE OF o`,
+        [orderId, userId]
       );
       const row = res.rows[0];
       if (!row) throw new TradingError(404, 'Order not found');
@@ -782,6 +809,7 @@ export class LedgerService {
       const mapped = mapOrder(updated.rows[0]!);
       await this.publishEvent({
         eventType: 'ORDER_CANCELLED',
+        userId: accRes.rows[0]?.user_id ?? userId,
         mode: mapped.mode,
         order: mapped,
         account: mapAccount(accRes.rows[0]!)
@@ -862,6 +890,7 @@ export class LedgerService {
       result.applyTriggers();
       await this.publishEvent({
         eventType: result.closedTrade ? 'POSITION_CLOSED' : 'ORDER_FILLED',
+        userId: acc.user_id,
         mode: acc.mode,
         order: result.order,
         position: result.position,
@@ -889,7 +918,8 @@ export class LedgerService {
   async squareOffPosition(
     mode: TradingMode,
     instrumentKey: string,
-    overridePrice?: number
+    overridePrice?: number,
+    userId = DEFAULT_LEGACY_USER_ID
   ): Promise<Account> {
     const upperKey = instrumentKey.toUpperCase();
     const fillPrice =
@@ -901,8 +931,8 @@ export class LedgerService {
     try {
       await client.query('BEGIN');
       const accRes = await client.query<AccountRow>(
-        'SELECT * FROM accounts WHERE mode = $1 FOR UPDATE',
-        [mode]
+        'SELECT * FROM accounts WHERE mode = $1 AND user_id = $2 FOR UPDATE',
+        [mode, userId]
       );
       const acc = accRes.rows[0];
       if (!acc) throw new TradingError(404, `Account not found for mode ${mode}`);
@@ -941,6 +971,7 @@ export class LedgerService {
       result.applyTriggers();
       await this.publishEvent({
         eventType: 'POSITION_CLOSED',
+        userId: acc.user_id ?? userId,
         mode,
         order: result.order,
         position: result.position,
@@ -956,22 +987,24 @@ export class LedgerService {
     }
   }
 
-  async flattenPositions(mode: TradingMode): Promise<Account> {
-    const open = await this.listPositions(mode);
+  async flattenPositions(mode: TradingMode, userId = DEFAULT_LEGACY_USER_ID): Promise<Account> {
+    const open = await this.listPositions(mode, userId);
     for (const p of open) {
       try {
-        await this.squareOffPosition(mode, p.instrumentKey);
+        await this.squareOffPosition(mode, p.instrumentKey, undefined, userId);
       } catch (err) {
         if (err instanceof TradingError && err.statusCode === 404) continue;
         throw err;
       }
     }
-    return this.getAccount(mode);
+    return this.getAccount(mode, userId);
   }
 
   async settleExpiredPositions(nowMs = Date.now()): Promise<number> {
-    const res = await this.pool.query<PositionRow>(
-      `SELECT * FROM positions WHERE net_qty <> 0 AND expiry IS NOT NULL`
+    const res = await this.pool.query<PositionRow & { user_id: string }>(
+      `SELECT p.*, a.user_id FROM positions p
+       JOIN accounts a ON a.id = p.account_id
+       WHERE p.net_qty <> 0 AND p.expiry IS NOT NULL`
     );
     let settled = 0;
 
@@ -985,7 +1018,7 @@ export class LedgerService {
       const intrinsic =
         p.option_type === 'CE' ? Math.max(0, spot - strike) : Math.max(0, strike - spot);
       try {
-        await this.squareOffPosition(p.mode, p.instrument_key, intrinsic);
+        await this.squareOffPosition(p.mode, p.instrument_key, intrinsic, p.user_id);
         settled++;
       } catch {
         // continue settling remaining expired positions

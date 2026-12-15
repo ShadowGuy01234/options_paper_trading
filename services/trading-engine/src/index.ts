@@ -174,35 +174,40 @@ async function main(): Promise<void> {
   }));
 
   const parseMode = (m?: string): TradingMode => (m === 'LIVE' ? 'LIVE' : 'REPLAY');
+  const parseUserId = (req: { headers: Record<string, unknown> }): string | undefined => {
+    const raw = req.headers['x-user-id'];
+    if (typeof raw === 'string' && UuidSchema.safeParse(raw).success) return raw;
+    return undefined;
+  };
 
   app.get<{ Querystring: { mode?: string } }>('/account', async (req) =>
-    ledger.getAccount(parseMode(req.query.mode))
+    ledger.getAccount(parseMode(req.query.mode), parseUserId(req))
   );
 
   app.post('/account/reset', async (req, reply) => {
     const parsed = ResetSchema.safeParse(req.body);
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() });
-    return ledger.resetAccount(parsed.data.mode, parsed.data.initialCapital);
+    return ledger.resetAccount(parsed.data.mode, parsed.data.initialCapital, parseUserId(req));
   });
 
   app.get<{ Querystring: { mode?: string } }>('/orders', async (req) =>
-    ledger.listOrders(parseMode(req.query.mode))
+    ledger.listOrders(parseMode(req.query.mode), parseUserId(req))
   );
 
   app.post('/orders', async (req, reply) => {
     const parsed = CreateOrderSchema.safeParse(req.body);
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() });
-    return ledger.placeOrder(parsed.data);
+    return ledger.placeOrder(parsed.data, parseUserId(req));
   });
 
   app.delete<{ Params: { id: string } }>('/orders/:id', async (req, reply) => {
     const parsedId = UuidSchema.safeParse(req.params.id);
     if (!parsedId.success) return reply.status(400).send({ error: 'Invalid order id' });
-    return ledger.cancelOrder(parsedId.data);
+    return ledger.cancelOrder(parsedId.data, parseUserId(req));
   });
 
   app.get<{ Querystring: { mode?: string } }>('/positions', async (req) =>
-    ledger.listPositions(parseMode(req.query.mode))
+    ledger.listPositions(parseMode(req.query.mode), parseUserId(req))
   );
 
   app.post<{ Params: { key: string }; Querystring: { mode?: string } }>(
@@ -214,17 +219,22 @@ async function main(): Promise<void> {
       } catch {
         return reply.status(400).send({ error: 'Invalid instrument key encoding' });
       }
-      return ledger.squareOffPosition(parseMode(req.query.mode), decodedKey);
+      return ledger.squareOffPosition(
+        parseMode(req.query.mode),
+        decodedKey,
+        undefined,
+        parseUserId(req)
+      );
     }
   );
 
   app.post<{ Body: { mode?: string } }>('/positions/flatten', async (req) => {
     const mode = parseMode(req.body?.mode);
-    return ledger.flattenPositions(mode);
+    return ledger.flattenPositions(mode, parseUserId(req));
   });
 
   app.get<{ Querystring: { mode?: string } }>('/executions', async (req) =>
-    ledger.listExecutions(parseMode(req.query.mode))
+    ledger.listExecutions(parseMode(req.query.mode), parseUserId(req))
   );
 
   const shutdown = async () => {
