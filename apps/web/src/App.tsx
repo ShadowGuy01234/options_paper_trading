@@ -150,7 +150,7 @@ export default function App() {
     setJournal(jrn);
   }, []);
 
-  const bootstrap = useCallback(async () => {
+  const bootstrap = useCallback(async (isCancelled?: () => boolean) => {
     const [rStatus, idxRes, macroRes, chRes, shiftsRes, pats, hits, alts] = await Promise.all([
       api.getReplayStatus().catch(() => null),
       api.getIndices().catch(() => ({ payload: [] })),
@@ -164,6 +164,7 @@ export default function App() {
 
     const resolvedMode: TradingMode = rStatus?.mode ?? 'REPLAY';
     const cRes = await api.getCandles(activeSymbol, timeframe, 600, resolvedMode).catch(() => null);
+    if (isCancelled?.()) return;
 
     if (rStatus) setReplayStatus(rStatus);
     if (idxRes?.payload) setIndices(idxRes.payload);
@@ -185,7 +186,8 @@ export default function App() {
 
   useEffect(() => {
     if (!token) return;
-    void bootstrap();
+    let cancelled = false;
+    void bootstrap(() => cancelled);
 
     const disconnect = connectGatewayWs(
       token,
@@ -260,7 +262,10 @@ export default function App() {
       setWsConnected
     );
 
-    return disconnect;
+    return () => {
+      cancelled = true;
+      disconnect();
+    };
   }, [token, activeSymbol, chainSymbol, selectedExpiry, timeframe, mode, bootstrap, loadTradingState]);
 
   // Ctrl+K shortcut toggles AI Co-Pilot tab in the right dock
