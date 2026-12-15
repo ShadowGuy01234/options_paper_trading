@@ -19,6 +19,8 @@ const DATABASE_URL =
 const STREAM_GROUP = 'trading_group';
 const STREAM_CONSUMER = 'trading-1';
 
+const UuidSchema = z.string().uuid();
+
 const ResetSchema = z.object({
   mode: z.enum(['LIVE', 'REPLAY']),
   initialCapital: z.number().positive().max(1_000_000_000).optional()
@@ -28,7 +30,14 @@ async function main(): Promise<void> {
   const app = Fastify({ logger: true });
   const redis = new Redis(REDIS_URL);
   const streamRedis = new Redis(REDIS_URL);
-  const pool = new pg.Pool({ connectionString: DATABASE_URL });
+  redis.on('error', (err) => app.log.error({ err: err.message }, 'Redis error'));
+  streamRedis.on('error', (err) => app.log.error({ err: err.message }, 'Stream Redis error'));
+  const pool = new pg.Pool({
+    connectionString: DATABASE_URL,
+    max: 15,
+    connectionTimeoutMillis: 5000,
+    idleTimeoutMillis: 30_000
+  });
 
   const priceCache = new PriceCache();
   const triggerIndex = new TriggerIndex();
@@ -65,26 +74,38 @@ async function main(): Promise<void> {
         )) as Array<[string, Array<[string, string[]]>]> | null;
 
         if (!entries) continue;
+        const ackIds: string[] = [];
         for (const [, messages] of entries) {
           for (const [msgId, fields] of messages) {
             const rawData = fields[1];
             if (rawData) {
-              const envelope = JSON.parse(rawData) as TickEnvelope;
-              const updatedKeys = priceCache.ingestEnvelope(envelope);
-              ticksProcessed++;
-              for (const k of updatedKeys) {
-                const quote = priceCache.getQuote(k);
-                if (!quote) continue;
-                const matches = triggerIndex.evaluate(k, quote.price);
-                for (const m of matches) {
-                  await ledger.executeTriggerWatch(m.watch, m.fillPrice).catch((err) => {
-                    app.log.error({ err: (err as Error).message, watchId: m.watch.watchId }, 'Trigger fill failed');
-                  });
+              let envelope: TickEnvelope | null = null;
+              try {
+                envelope = JSON.parse(rawData) as TickEnvelope;
+              } catch (parseErr) {
+                app.log.warn({ msgId, err: (parseErr as Error).message }, 'Dropping malformed tick envelope');
+              }
+              if (envelope) {
+                const updatedKeys = priceCache.ingestEnvelope(envelope);
+                ticksProcessed++;
+                const evalMode: TradingMode = envelope.mode === 'REPLAY' ? 'REPLAY' : 'LIVE';
+                for (const k of updatedKeys) {
+                  const quote = priceCache.getQuote(k, evalMode);
+                  if (!quote) continue;
+                  const matches = triggerIndex.evaluate(k, quote.price, evalMode);
+                  for (const m of matches) {
+                    await ledger.executeTriggerWatch(m.watch, m.fillPrice).catch((err) => {
+                      app.log.error({ err: (err as Error).message, watchId: m.watch.watchId }, 'Trigger fill failed');
+                    });
+                  }
                 }
               }
             }
-            await streamRedis.xack(REDIS_KEYS.STREAM_TICKS, STREAM_GROUP, msgId);
+            ackIds.push(msgId);
           }
+        }
+        if (ackIds.length > 0) {
+          await streamRedis.xack(REDIS_KEYS.STREAM_TICKS, STREAM_GROUP, ...ackIds);
         }
       } catch (err) {
         const msg = (err as Error).message;
@@ -101,16 +122,25 @@ async function main(): Promise<void> {
   };
   void consumeLoop();
 
+  let sweeping = false;
   const expirySweepTimer = setInterval(() => {
-    void ledger.settleExpiredPositions().catch(() => undefined);
+    if (sweeping) return;
+    sweeping = true;
+    priceCache.pruneStale();
+    void ledger
+      .settleExpiredPositions()
+      .catch((err) => app.log.warn({ err: (err as Error).message }, 'Expiry sweep error'))
+      .finally(() => {
+        sweeping = false;
+      });
   }, 60_000);
 
   app.setErrorHandler((error, _req, reply) => {
     if (error instanceof TradingError) {
       return reply.status(error.statusCode).send({ error: error.message });
     }
-    const msg = error instanceof Error ? error.message : String(error);
-    return reply.status(500).send({ error: msg });
+    app.log.error({ err: error }, 'Unhandled trading-engine error');
+    return reply.status(500).send({ error: 'Internal server error' });
   });
 
   app.get('/healthz', async () => ({ ok: true, service: 'trading-engine' }));
@@ -151,9 +181,11 @@ async function main(): Promise<void> {
     return ledger.placeOrder(parsed.data);
   });
 
-  app.delete<{ Params: { id: string } }>('/orders/:id', async (req) =>
-    ledger.cancelOrder(req.params.id)
-  );
+  app.delete<{ Params: { id: string } }>('/orders/:id', async (req, reply) => {
+    const parsedId = UuidSchema.safeParse(req.params.id);
+    if (!parsedId.success) return reply.status(400).send({ error: 'Invalid order id' });
+    return ledger.cancelOrder(parsedId.data);
+  });
 
   app.get<{ Querystring: { mode?: string } }>('/positions', async (req) =>
     ledger.listPositions(parseMode(req.query.mode))
@@ -161,16 +193,20 @@ async function main(): Promise<void> {
 
   app.post<{ Params: { key: string }; Querystring: { mode?: string } }>(
     '/positions/:key/square-off',
-    async (req) => ledger.squareOffPosition(parseMode(req.query.mode), decodeURIComponent(req.params.key))
+    async (req, reply) => {
+      let decodedKey: string;
+      try {
+        decodedKey = decodeURIComponent(req.params.key);
+      } catch {
+        return reply.status(400).send({ error: 'Invalid instrument key encoding' });
+      }
+      return ledger.squareOffPosition(parseMode(req.query.mode), decodedKey);
+    }
   );
 
   app.post<{ Body: { mode?: string } }>('/positions/flatten', async (req) => {
     const mode = parseMode(req.body?.mode);
-    const open = await ledger.listPositions(mode);
-    for (const p of open) {
-      await ledger.squareOffPosition(mode, p.instrumentKey);
-    }
-    return ledger.getAccount(mode);
+    return ledger.flattenPositions(mode);
   });
 
   app.get<{ Querystring: { mode?: string } }>('/executions', async (req) =>

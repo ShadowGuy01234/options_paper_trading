@@ -51,12 +51,13 @@ export class TriggerIndex {
     return total;
   }
 
-  evaluate(instrumentKey: string, ltp: number): TriggerMatch[] {
+  evaluate(instrumentKey: string, ltp: number, mode?: TradingMode): TriggerMatch[] {
     const bucket = this.byKey.get(instrumentKey.toUpperCase());
     if (!bucket || ltp <= 0) return [];
 
     const matches: TriggerMatch[] = [];
     for (const watch of bucket.values()) {
+      if (mode && watch.mode !== mode) continue;
       if (watch.kind === 'ORDER') {
         if (watch.orderType === 'LIMIT' && watch.limitPrice != null) {
           const hit =

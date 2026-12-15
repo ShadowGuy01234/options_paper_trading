@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type pg from 'pg';
 import type { Redis } from 'ioredis';
 import {
@@ -313,17 +314,10 @@ export class LedgerService {
         'SELECT * FROM positions WHERE account_id = $1',
         [acc.id]
       );
-      for (const p of posRes.rows) {
-        this.triggerIndex.remove(p.instrument_key, p.id);
-      }
-
       const ordRes = await client.query<OrderRow>(
         `SELECT * FROM orders WHERE account_id = $1 AND status = 'OPEN'`,
         [acc.id]
       );
-      for (const o of ordRes.rows) {
-        this.triggerIndex.remove(o.instrument_key, o.id);
-      }
 
       await client.query(`UPDATE orders SET status = 'CANCELLED', updated_at = NOW() WHERE account_id = $1 AND status = 'OPEN'`, [acc.id]);
       await client.query('DELETE FROM positions WHERE account_id = $1', [acc.id]);
@@ -335,6 +329,12 @@ export class LedgerService {
         [acc.id, initialCapital]
       );
       await client.query('COMMIT');
+      for (const p of posRes.rows) {
+        this.triggerIndex.remove(p.instrument_key, p.id);
+      }
+      for (const o of ordRes.rows) {
+        this.triggerIndex.remove(o.instrument_key, o.id);
+      }
       const mapped = mapAccount(updated.rows[0]!);
       await this.publishEvent({ eventType: 'ACCOUNT_RESET', mode, account: mapped });
       return mapped;
@@ -379,7 +379,7 @@ export class LedgerService {
     mode: TradingMode,
     allowMissingForPending: boolean
   ): LiveQuoteEntry | undefined {
-    const q = this.priceCache.getQuote(instrumentKey);
+    const q = this.priceCache.getQuote(instrumentKey, mode);
     if (!q) {
       if (allowMissingForPending) return undefined;
       throw new TradingError(422, `No live quote available for ${instrumentKey}`);
@@ -395,7 +395,8 @@ export class LedgerService {
 
   private async recomputeAccountMargin(
     client: pg.PoolClient,
-    accountId: string
+    accountId: string,
+    mode: TradingMode
   ): Promise<number> {
     const res = await client.query<PositionRow>(
       'SELECT * FROM positions WHERE account_id = $1 AND net_qty <> 0',
@@ -403,9 +404,11 @@ export class LedgerService {
     );
     const positions = res.rows.map(mapPosition);
     let totalMargin = 0;
+    const idsToUpdate: string[] = [];
+    const marginsToUpdate: number[] = [];
 
     for (const p of positions) {
-      const spot = this.priceCache.getSpot(p.underlying) ?? p.avgPrice;
+      const spot = this.priceCache.getSpot(p.underlying, mode) ?? p.avgPrice;
       const otherPositions = positions.filter((other) => other.id !== p.id);
       const margin = calculateRequiredMargin({
         instrumentType: p.instrumentType,
@@ -419,8 +422,21 @@ export class LedgerService {
         expiry: p.expiry,
         existingPositions: otherPositions
       });
-      await client.query('UPDATE positions SET blocked_margin = $2 WHERE id = $1', [p.id, margin]);
+      if (Math.abs(margin - p.blockedMargin) > 0.005) {
+        idsToUpdate.push(p.id);
+        marginsToUpdate.push(margin);
+      }
       totalMargin += margin;
+    }
+
+    if (idsToUpdate.length > 0) {
+      await client.query(
+        `UPDATE positions AS p
+         SET blocked_margin = v.margin
+         FROM UNNEST($1::uuid[], $2::numeric[]) AS v(id, margin)
+         WHERE p.id = v.id`,
+        [idsToUpdate, marginsToUpdate]
+      );
     }
 
     return Number(totalMargin.toFixed(2));
@@ -436,6 +452,7 @@ export class LedgerService {
     position: Position | null;
     account: Account;
     closedTrade?: ClosedTradeSummary;
+    applyTriggers: () => void;
   }> {
     const fillPrice = Number(roundToTick(fillPriceRaw).toFixed(2));
     const charges = calculateExecutionCharges({
@@ -474,23 +491,25 @@ export class LedgerService {
     const prevAvg = existingPos ? Number(existingPos.avg_price) : 0;
 
     const transition = computePositionTransition(prevQty, prevAvg, order.side, order.qty, fillPrice);
+    const isFlip = prevQty !== 0 && transition.nextNetQty !== 0 && Math.sign(prevQty) !== Math.sign(transition.nextNetQty);
     const slPrice =
       order.order_type === 'BRACKET' && order.stop_loss_price !== null
         ? Number(order.stop_loss_price)
-        : existingPos?.sl_price !== undefined && existingPos?.sl_price !== null
+        : !isFlip && existingPos?.sl_price !== undefined && existingPos?.sl_price !== null
           ? Number(existingPos.sl_price)
           : null;
     const targetPrice =
       order.order_type === 'BRACKET' && order.target_price !== null
         ? Number(order.target_price)
-        : existingPos?.target_price !== undefined && existingPos?.target_price !== null
+        : !isFlip && existingPos?.target_price !== undefined && existingPos?.target_price !== null
           ? Number(existingPos.target_price)
           : null;
 
     let savedPosRow: PositionRow | null = null;
+    let removedPosTrigger: { key: string; id: string } | null = null;
     if (transition.nextNetQty === 0) {
       if (existingPos) {
-        this.triggerIndex.remove(existingPos.instrument_key, existingPos.id);
+        removedPosTrigger = { key: existingPos.instrument_key, id: existingPos.id };
         await client.query('DELETE FROM positions WHERE id = $1', [existingPos.id]);
       }
     } else if (existingPos) {
@@ -534,7 +553,7 @@ export class LedgerService {
       savedPosRow = insertedPos.rows[0]!;
     }
 
-    const totalBlocked = await this.recomputeAccountMargin(client, acc.id);
+    const totalBlocked = await this.recomputeAccountMargin(client, acc.id, order.mode);
     const nextCash = Number(
       (Number(acc.cash_balance) + transition.grossPnl - charges.totalCharges).toFixed(2)
     );
@@ -558,21 +577,28 @@ export class LedgerService {
       [acc.id, nextCash, totalBlocked, nextRealized]
     );
 
-    if (savedPosRow && (savedPosRow.sl_price !== null || savedPosRow.target_price !== null)) {
-      this.triggerIndex.add({
-        watchId: savedPosRow.id,
-        kind: 'POSITION_BRACKET',
-        mode: savedPosRow.mode,
-        accountId: acc.id,
-        instrumentKey: savedPosRow.instrument_key,
-        side: savedPosRow.net_qty > 0 ? 'SELL' : 'BUY',
-        orderType: 'MARKET',
-        qty: Math.abs(savedPosRow.net_qty),
-        slPrice: savedPosRow.sl_price !== null ? Number(savedPosRow.sl_price) : null,
-        targetPrice: savedPosRow.target_price !== null ? Number(savedPosRow.target_price) : null,
-        positionSide: savedPosRow.net_qty > 0 ? 'BUY' : 'SELL'
-      });
-    }
+    const applyTriggers = () => {
+      if (removedPosTrigger) {
+        this.triggerIndex.remove(removedPosTrigger.key, removedPosTrigger.id);
+      }
+      if (savedPosRow && (savedPosRow.sl_price !== null || savedPosRow.target_price !== null)) {
+        this.triggerIndex.add({
+          watchId: savedPosRow.id,
+          kind: 'POSITION_BRACKET',
+          mode: savedPosRow.mode,
+          accountId: acc.id,
+          instrumentKey: savedPosRow.instrument_key,
+          side: savedPosRow.net_qty > 0 ? 'SELL' : 'BUY',
+          orderType: 'MARKET',
+          qty: Math.abs(savedPosRow.net_qty),
+          slPrice: savedPosRow.sl_price !== null ? Number(savedPosRow.sl_price) : null,
+          targetPrice: savedPosRow.target_price !== null ? Number(savedPosRow.target_price) : null,
+          positionSide: savedPosRow.net_qty > 0 ? 'BUY' : 'SELL'
+        });
+      } else if (savedPosRow) {
+        this.triggerIndex.remove(savedPosRow.instrument_key, savedPosRow.id);
+      }
+    };
 
     let closedTrade: ClosedTradeSummary | undefined;
     if (transition.closedQty > 0 && existingPos) {
@@ -598,7 +624,8 @@ export class LedgerService {
       order: mapOrder(updatedOrdRes.rows[0]!),
       position: savedPosRow ? mapPosition(savedPosRow) : null,
       account: mapAccount(updatedAccRes.rows[0]!),
-      closedTrade
+      closedTrade,
+      applyTriggers
     };
   }
 
@@ -688,6 +715,7 @@ export class LedgerService {
       if (isImmediate) {
         const result = await this.fillOrderInTx(client, acc, orderRow, quote!.price);
         await client.query('COMMIT');
+        result.applyTriggers();
         await this.publishEvent({
           eventType: result.closedTrade ? 'POSITION_CLOSED' : 'ORDER_FILLED',
           mode: input.mode,
@@ -812,7 +840,7 @@ export class LedgerService {
            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'MARKET',$11,'OPEN')
            RETURNING *`,
           [
-            `bracket-${pos.id}-${Date.now()}`,
+            `bracket-${pos.id}-${crypto.randomUUID()}`,
             acc.id,
             pos.mode,
             pos.instrument_key,
@@ -831,6 +859,7 @@ export class LedgerService {
       const result = await this.fillOrderInTx(client, acc, orderRow, fillPrice);
       await client.query('COMMIT');
       this.triggerIndex.remove(watch.instrumentKey, watch.watchId);
+      result.applyTriggers();
       await this.publishEvent({
         eventType: result.closedTrade ? 'POSITION_CLOSED' : 'ORDER_FILLED',
         mode: acc.mode,
@@ -841,15 +870,32 @@ export class LedgerService {
       });
     } catch (err) {
       await client.query('ROLLBACK');
+      if (err instanceof TradingError && err.statusCode === 422 && watch.kind === 'ORDER') {
+        await this.pool
+          .query(
+            `UPDATE orders SET status = 'REJECTED', rejection_reason = $2, updated_at = NOW()
+             WHERE id = $1 AND status = 'OPEN'`,
+            [watch.watchId, err.message]
+          )
+          .catch(() => undefined);
+        this.triggerIndex.remove(watch.instrumentKey, watch.watchId);
+      }
       throw err;
     } finally {
       client.release();
     }
   }
 
-  async squareOffPosition(mode: TradingMode, instrumentKey: string): Promise<Account> {
+  async squareOffPosition(
+    mode: TradingMode,
+    instrumentKey: string,
+    overridePrice?: number
+  ): Promise<Account> {
     const upperKey = instrumentKey.toUpperCase();
-    const quote = this.validateLiveQuote(upperKey, mode, false);
+    const fillPrice =
+      overridePrice !== undefined
+        ? overridePrice
+        : this.validateLiveQuote(upperKey, mode, false)!.price;
 
     const client = await this.pool.connect();
     try {
@@ -876,7 +922,7 @@ export class LedgerService {
          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'MARKET',$11,'OPEN')
          RETURNING *`,
         [
-          `sqoff-${pos.id}-${Date.now()}`,
+          `sqoff-${pos.id}-${crypto.randomUUID()}`,
           acc.id,
           mode,
           pos.instrument_key,
@@ -889,9 +935,10 @@ export class LedgerService {
           Math.abs(pos.net_qty)
         ]
       );
-      const result = await this.fillOrderInTx(client, acc, ordIns.rows[0]!, quote!.price);
+      const result = await this.fillOrderInTx(client, acc, ordIns.rows[0]!, fillPrice);
       await client.query('COMMIT');
       this.triggerIndex.remove(pos.instrument_key, pos.id);
+      result.applyTriggers();
       await this.publishEvent({
         eventType: 'POSITION_CLOSED',
         mode,
@@ -909,31 +956,40 @@ export class LedgerService {
     }
   }
 
+  async flattenPositions(mode: TradingMode): Promise<Account> {
+    const open = await this.listPositions(mode);
+    for (const p of open) {
+      try {
+        await this.squareOffPosition(mode, p.instrumentKey);
+      } catch (err) {
+        if (err instanceof TradingError && err.statusCode === 404) continue;
+        throw err;
+      }
+    }
+    return this.getAccount(mode);
+  }
+
   async settleExpiredPositions(nowMs = Date.now()): Promise<number> {
     const res = await this.pool.query<PositionRow>(
-      `SELECT * FROM positions WHERE net_qty <> 0 AND expiry IS NOT NULL AND mode = 'LIVE'`
+      `SELECT * FROM positions WHERE net_qty <> 0 AND expiry IS NOT NULL`
     );
     let settled = 0;
 
     for (const p of res.rows) {
       const expMs = parseExpiryTimestampMs(p.expiry!);
       if (nowMs < expMs) continue;
-      const spot = this.priceCache.getSpot(p.underlying);
+      const spot = this.priceCache.getSpot(p.underlying, p.mode);
       if (!spot || p.strike === null || !p.option_type) continue;
 
       const strike = Number(p.strike);
       const intrinsic =
         p.option_type === 'CE' ? Math.max(0, spot - strike) : Math.max(0, strike - spot);
-      this.priceCache.setQuote(p.instrument_key, {
-        price: intrinsic,
-        spot,
-        updatedAtMs: nowMs,
-        sourceTimestamp: new Date(nowMs).toISOString(),
-        mode: 'LIVE',
-        isStale: false
-      });
-      await this.squareOffPosition(p.mode, p.instrument_key);
-      settled++;
+      try {
+        await this.squareOffPosition(p.mode, p.instrument_key, intrinsic);
+        settled++;
+      } catch {
+        // continue settling remaining expired positions
+      }
     }
     return settled;
   }
