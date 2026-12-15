@@ -205,7 +205,9 @@ services:
       SERVICE_NAME: api-gateway
       PORT: 4000
       NODE_OPTIONS: --max-old-space-size=256
+      DATABASE_URL: postgres://${POSTGRES_USER:-paper_trade}:${POSTGRES_PASSWORD:-paper_trade_secret}@postgres:5432/${POSTGRES_DB:-paper_trade}
       REDIS_URL: redis://redis:6379
+      INITIAL_VIRTUAL_CAPITAL: ${INITIAL_VIRTUAL_CAPITAL:-1000000}
       MARKET_INGESTOR_URL: http://market-ingestor:4001
       ANALYTICS_URL: http://analytics-service:4002
       TRADING_ENGINE_URL: http://trading-engine:4003
@@ -215,6 +217,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:-dev-only-jwt-secret-change-for-production-oracle-vps}
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
       market-ingestor:

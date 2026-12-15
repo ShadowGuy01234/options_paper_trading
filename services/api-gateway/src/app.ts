@@ -2,20 +2,31 @@ import crypto from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
 import websocket from '@fastify/websocket';
 import type { Redis } from 'ioredis';
+import type pg from 'pg';
 import {
+  DEFAULT_LEGACY_USER_ID,
   LoginSchema,
   REDIS_KEYS,
+  SignupSchema,
   SUPPORTED_TIMEFRAMES,
   type CandleSeriesResponse,
   type Timeframe
 } from '@paper-trade/shared';
-import { constantTimeEquals, signJwt, verifyJwt } from './auth.js';
+import {
+  constantTimeEquals,
+  hashPassword,
+  signJwt,
+  verifyJwt,
+  verifyPassword,
+  type TokenPayload
+} from './auth.js';
 
 export interface GatewayConfig {
   appUsername: string;
   appPassword: string;
   jwtSecret: string;
   internalServiceToken?: string;
+  initialVirtualCapital?: number;
   marketIngestorUrl: string;
   analyticsUrl: string;
   tradingEngineUrl: string;
@@ -25,11 +36,13 @@ export interface GatewayConfig {
 export interface GatewayDeps {
   redis: Pick<Redis, 'get' | 'ping'>;
   subRedis?: Pick<Redis, 'subscribe' | 'on'>;
+  pool?: pg.Pool;
   config: GatewayConfig;
   fetcher?: typeof fetch;
 }
 
 interface WsClient {
+  userId: string;
   send: (msg: string) => void;
   isOpen: () => boolean;
   subscriptions: Set<string>;
@@ -103,23 +116,36 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
     }
   });
 
-  // Auth enforcement on /api/* (except /api/auth/login and OPTIONS)
+  // Auth enforcement on /api/* (except /api/auth/login, /api/auth/signup, and OPTIONS)
   app.addHook('preHandler', async (req, reply) => {
     if (req.method === 'OPTIONS') return;
     const url = req.url.split('?')[0] ?? '';
-    if (!url.startsWith('/api/') || url === '/api/auth/login') return;
+    if (!url.startsWith('/api/') || url === '/api/auth/login' || url === '/api/auth/signup') return;
 
     const auth = req.headers.authorization;
     const token = auth?.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-    if (!token || !verifyJwt(token, deps.config.jwtSecret)) {
+    const payload = token ? verifyJwt(token, deps.config.jwtSecret) : null;
+    if (!payload) {
       return reply.status(401).send({ error: 'Unauthorized: valid Bearer token required' });
     }
+    (req as { authUser?: TokenPayload }).authUser = payload;
   });
+
+  const getUserId = (req: unknown): string => {
+    const u = (req as { authUser?: TokenPayload }).authUser;
+    return u?.uid ?? DEFAULT_LEGACY_USER_ID;
+  };
 
   async function forwardJson(
     baseUrl: string,
     path: string,
-    opts: { method?: string; body?: unknown; timeoutMs: number; requestId?: string }
+    opts: {
+      method?: string;
+      body?: unknown;
+      timeoutMs: number;
+      requestId?: string;
+      userId?: string;
+    }
   ): Promise<{ status: number; data: unknown }> {
     try {
       const res = await doFetch(`${baseUrl}${path}`, {
@@ -128,6 +154,7 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
         headers: {
           ...(opts.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
           ...(opts.requestId ? { 'X-Request-Id': opts.requestId } : {}),
+          ...(opts.userId ? { 'X-User-Id': opts.userId } : {}),
           ...(deps.config.internalServiceToken
             ? { 'X-Internal-Token': deps.config.internalServiceToken }
             : {})
@@ -173,6 +200,73 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
   });
 
   // Auth (rate-limited per IP)
+  app.post('/api/auth/signup', async (req, reply) => {
+    if (!deps.pool) {
+      return reply.status(503).send({ error: 'Account registration unavailable' });
+    }
+    const now = Date.now();
+    const ip = req.ip || 'unknown';
+    const rec = loginAttempts.get(ip);
+    if (rec && rec.resetAt > now) {
+      if (rec.count >= LOGIN_RATE_MAX) {
+        return reply.status(429).send({ error: 'Too many attempts. Try again shortly.' });
+      }
+      rec.count++;
+    } else {
+      if (loginAttempts.size > 1000) loginAttempts.clear();
+      loginAttempts.set(ip, { count: 1, resetAt: now + LOGIN_RATE_WINDOW_MS });
+    }
+
+    const parsed = SignupSchema.safeParse(req.body);
+    if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() });
+
+    const username = parsed.data.username.toLowerCase();
+    const email = parsed.data.email.toLowerCase();
+    const passwordHash = await hashPassword(parsed.data.password);
+    const initialCap = deps.config.initialVirtualCapital ?? 1_000_000;
+
+    const client = await deps.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const dup = await client.query<{ id: string }>(
+        'SELECT id FROM users WHERE username = $1 OR email = $2 LIMIT 1',
+        [username, email]
+      );
+      if (dup.rows[0]) {
+        await client.query('ROLLBACK');
+        return reply.status(409).send({ error: 'Username or email is already registered' });
+      }
+
+      const userRes = await client.query<{ id: string; username: string; email: string }>(
+        `INSERT INTO users (username, email, password_hash)
+         VALUES ($1, $2, $3)
+         RETURNING id, username, email`,
+        [username, email, passwordHash]
+      );
+      const user = userRes.rows[0]!;
+
+      await client.query(
+        `INSERT INTO accounts (user_id, mode, initial_capital, cash_balance, blocked_margin, realized_pnl)
+         VALUES ($1, 'LIVE', $2, $2, 0, 0), ($1, 'REPLAY', $2, $2, 0, 0)`,
+        [user.id, initialCap]
+      );
+      await client.query('COMMIT');
+
+      loginAttempts.delete(ip);
+      const token = signJwt(user.username, deps.config.jwtSecret, 86400 * 7, user.id);
+      return { token, username: user.username, user };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      const msg = (err as { code?: string }).code === '23505'
+        ? 'Username or email is already registered'
+        : 'Failed to create account';
+      const status = (err as { code?: string }).code === '23505' ? 409 : 500;
+      return reply.status(status).send({ error: msg });
+    } finally {
+      client.release();
+    }
+  });
+
   app.post('/api/auth/login', async (req, reply) => {
     const now = Date.now();
     const ip = req.ip || 'unknown';
@@ -189,14 +283,79 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
 
     const parsed = LoginSchema.safeParse(req.body);
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() });
+
+    const identifier = parsed.data.username.toLowerCase();
+
+    if (deps.pool) {
+      const res = await deps.pool.query<{
+        id: string;
+        username: string;
+        email: string;
+        password_hash: string;
+      }>(
+        'SELECT id, username, email, password_hash FROM users WHERE username = $1 OR email = $1 LIMIT 1',
+        [identifier]
+      );
+      const user = res.rows[0];
+      if (user) {
+        const isValid =
+          user.password_hash === '__legacy_env_auth__'
+            ? constantTimeEquals(parsed.data.password, deps.config.appPassword)
+            : await verifyPassword(parsed.data.password, user.password_hash);
+        if (!isValid) {
+          return reply.status(401).send({ error: 'Invalid credentials' });
+        }
+        loginAttempts.delete(ip);
+        const token = signJwt(user.username, deps.config.jwtSecret, 86400 * 7, user.id);
+        return {
+          token,
+          username: user.username,
+          user: { id: user.id, username: user.username, email: user.email }
+        };
+      }
+      return reply.status(401).send({ error: 'Invalid credentials' });
+    }
+
     const okUser = constantTimeEquals(parsed.data.username, deps.config.appUsername);
     const okPass = constantTimeEquals(parsed.data.password, deps.config.appPassword);
     if (!okUser || !okPass) {
       return reply.status(401).send({ error: 'Invalid credentials' });
     }
     loginAttempts.delete(ip);
-    const token = signJwt(parsed.data.username, deps.config.jwtSecret);
-    return { token, username: parsed.data.username };
+    const token = signJwt(
+      parsed.data.username,
+      deps.config.jwtSecret,
+      86400 * 7,
+      DEFAULT_LEGACY_USER_ID
+    );
+    return {
+      token,
+      username: parsed.data.username,
+      user: {
+        id: DEFAULT_LEGACY_USER_ID,
+        username: parsed.data.username,
+        email: `${parsed.data.username}@strikelab.local`
+      }
+    };
+  });
+
+  app.get('/api/auth/me', async (req) => {
+    const authUser = (req as { authUser?: TokenPayload }).authUser;
+    const userId = authUser?.uid ?? DEFAULT_LEGACY_USER_ID;
+    if (deps.pool) {
+      const res = await deps.pool.query<{ id: string; username: string; email: string }>(
+        'SELECT id, username, email FROM users WHERE id = $1',
+        [userId]
+      );
+      if (res.rows[0]) return { user: res.rows[0] };
+    }
+    return {
+      user: {
+        id: userId,
+        username: authUser?.sub ?? deps.config.appUsername,
+        email: `${authUser?.sub ?? deps.config.appUsername}@strikelab.local`
+      }
+    };
   });
 
   // Market & Replay Hot Reads (<5ms Redis path)
@@ -348,7 +507,8 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
   app.get('/api/analytics/patterns', async (req, reply) => {
     const res = await forwardJson(deps.config.analyticsUrl, '/patterns', {
       timeoutMs: 2000,
-      requestId: String(req.headers['x-request-id'])
+      requestId: String(req.headers['x-request-id']),
+      userId: getUserId(req)
     });
     return reply.status(res.status).send(res.data);
   });
@@ -358,7 +518,8 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
       method: 'POST',
       body: req.body,
       timeoutMs: 2000,
-      requestId: String(req.headers['x-request-id'])
+      requestId: String(req.headers['x-request-id']),
+      userId: getUserId(req)
     });
     return reply.status(res.status).send(res.data);
   });
@@ -367,7 +528,12 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
     const res = await forwardJson(
       deps.config.analyticsUrl,
       `/patterns/${encodeURIComponent(req.params.id)}`,
-      { method: 'DELETE', timeoutMs: 2000, requestId: String(req.headers['x-request-id']) }
+      {
+        method: 'DELETE',
+        timeoutMs: 2000,
+        requestId: String(req.headers['x-request-id']),
+        userId: getUserId(req)
+      }
     );
     return reply.status(res.status).send(res.data);
   });
@@ -392,7 +558,8 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
       const mode = req.query.mode === 'LIVE' ? 'LIVE' : 'REPLAY';
       const res = await forwardJson(deps.config.tradingEngineUrl, `${targetPath}?mode=${mode}`, {
         timeoutMs: 1500,
-        requestId: String(req.headers['x-request-id'])
+        requestId: String(req.headers['x-request-id']),
+        userId: getUserId(req)
       });
       return reply.status(res.status).send(res.data);
     });
@@ -407,7 +574,8 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
       method: 'POST',
       body: req.body,
       timeoutMs: 1500,
-      requestId: String(req.headers['x-request-id'])
+      requestId: String(req.headers['x-request-id']),
+      userId: getUserId(req)
     });
     return reply.status(res.status).send(res.data);
   });
@@ -417,7 +585,8 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
       method: 'POST',
       body: req.body,
       timeoutMs: 1500,
-      requestId: String(req.headers['x-request-id'])
+      requestId: String(req.headers['x-request-id']),
+      userId: getUserId(req)
     });
     return reply.status(res.status).send(res.data);
   });
@@ -426,7 +595,12 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
     const res = await forwardJson(
       deps.config.tradingEngineUrl,
       `/orders/${encodeURIComponent(req.params.id)}`,
-      { method: 'DELETE', timeoutMs: 1500, requestId: String(req.headers['x-request-id']) }
+      {
+        method: 'DELETE',
+        timeoutMs: 1500,
+        requestId: String(req.headers['x-request-id']),
+        userId: getUserId(req)
+      }
     );
     return reply.status(res.status).send(res.data);
   });
@@ -438,7 +612,12 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
       const res = await forwardJson(
         deps.config.tradingEngineUrl,
         `/positions/${encodeURIComponent(req.params.key)}/square-off?mode=${mode}`,
-        { method: 'POST', timeoutMs: 1500, requestId: String(req.headers['x-request-id']) }
+        {
+          method: 'POST',
+          timeoutMs: 1500,
+          requestId: String(req.headers['x-request-id']),
+          userId: getUserId(req)
+        }
       );
       return reply.status(res.status).send(res.data);
     }
@@ -449,7 +628,8 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
       method: 'POST',
       body: req.body,
       timeoutMs: 1500,
-      requestId: String(req.headers['x-request-id'])
+      requestId: String(req.headers['x-request-id']),
+      userId: getUserId(req)
     });
     return reply.status(res.status).send(res.data);
   });
@@ -461,7 +641,8 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
         method: 'POST',
         body: req.body,
         timeoutMs: 30000,
-        requestId: String(req.headers['x-request-id'])
+        requestId: String(req.headers['x-request-id']),
+        userId: getUserId(req)
       });
       return reply.status(res.status).send(res.data);
     });
@@ -474,7 +655,8 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
   app.get('/api/ai/alerts', async (req, reply) => {
     const res = await forwardJson(deps.config.aiCopilotUrl, '/ai/alerts', {
       timeoutMs: 5000,
-      requestId: String(req.headers['x-request-id'])
+      requestId: String(req.headers['x-request-id']),
+      userId: getUserId(req)
     });
     return reply.status(res.status).send(res.data);
   });
@@ -483,7 +665,8 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
     const mode = req.query.mode === 'LIVE' ? 'LIVE' : 'REPLAY';
     const res = await forwardJson(deps.config.aiCopilotUrl, `/ai/journal?mode=${mode}`, {
       timeoutMs: 5000,
-      requestId: String(req.headers['x-request-id'])
+      requestId: String(req.headers['x-request-id']),
+      userId: getUserId(req)
     });
     return reply.status(res.status).send(res.data);
   });
@@ -497,12 +680,14 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
       }
       const urlObj = new URL(req.url, 'http://localhost');
       const token = urlObj.searchParams.get('token') ?? '';
-      if (!verifyJwt(token, deps.config.jwtSecret)) {
+      const payload = verifyJwt(token, deps.config.jwtSecret);
+      if (!payload) {
         socket.close(4001, 'Unauthorized');
         return;
       }
 
       const client: WsClient = {
+        userId: payload.uid ?? DEFAULT_LEGACY_USER_ID,
         send: (msg: string) => socket.send(msg),
         isOpen: () => socket.readyState === 1,
         subscriptions: new Set([
@@ -564,15 +749,18 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
     void deps.subRedis.subscribe(...channels);
     deps.subRedis.on('message', (channel: string, raw: string) => {
       if (wsClients.size === 0) return;
-      const parsed = safeJsonParse(raw);
+      const parsed = safeJsonParse<Record<string, unknown>>(raw);
       if (parsed === null) return;
       const eventType = channel.replace('pubsub:', '');
+      const targetUserId =
+        eventType === 'orders' && typeof parsed.userId === 'string' ? parsed.userId : null;
       const frame = JSON.stringify({ type: eventType, data: parsed });
       for (const client of wsClients) {
         if (!client.isOpen()) {
           wsClients.delete(client);
           continue;
         }
+        if (targetUserId && client.userId !== targetUserId) continue;
         if (client.subscriptions.has(eventType) || client.subscriptions.has('*')) {
           try {
             client.send(frame);

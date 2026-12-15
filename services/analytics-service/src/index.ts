@@ -520,7 +520,31 @@ async function main(): Promise<void> {
     });
   });
 
-  app.get('/patterns', async () => loadPatternConfigs(pool));
+  const parseUserId = (req: { headers: Record<string, unknown> }): string | null => {
+    const raw = req.headers['x-user-id'];
+    if (typeof raw === 'string' && z.string().uuid().safeParse(raw).success) return raw;
+    return null;
+  };
+
+  app.get('/patterns', async (req) => {
+    const userId = parseUserId(req);
+    const res = await pool.query(
+      `SELECT id, name, base_pattern, is_pinned, enabled, timeframes, rules_json
+       FROM pattern_configs
+       WHERE user_id IS NULL OR user_id = $1
+       ORDER BY created_at ASC`,
+      [userId]
+    );
+    return res.rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      basePattern: r.base_pattern,
+      isPinned: r.is_pinned,
+      enabled: r.enabled,
+      timeframes: r.timeframes,
+      rules: r.rules_json ?? {}
+    }));
+  });
 
   app.post('/patterns', async (req, reply) => {
     const parsed = CreatePatternSchema.safeParse(req.body);
@@ -528,17 +552,18 @@ async function main(): Promise<void> {
       return reply.status(400).send({ error: parsed.error.flatten() });
     }
     const d = parsed.data;
+    const userId = parseUserId(req);
     const res = await pool.query(
-      `INSERT INTO pattern_configs (name, base_pattern, is_pinned, enabled, timeframes, rules_json)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb)
-       ON CONFLICT (name) DO UPDATE
+      `INSERT INTO pattern_configs (user_id, name, base_pattern, is_pinned, enabled, timeframes, rules_json)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+       ON CONFLICT (COALESCE(user_id, '00000000-0000-0000-0000-000000000000'::uuid), name) DO UPDATE
          SET base_pattern = EXCLUDED.base_pattern,
              is_pinned = EXCLUDED.is_pinned,
              enabled = EXCLUDED.enabled,
              timeframes = EXCLUDED.timeframes,
              rules_json = EXCLUDED.rules_json
        RETURNING id, name, base_pattern, is_pinned, enabled, timeframes, rules_json`,
-      [d.name, d.basePattern, d.isPinned, d.enabled, d.timeframes, JSON.stringify(d.rules)]
+      [userId, d.name, d.basePattern, d.isPinned, d.enabled, d.timeframes, JSON.stringify(d.rules)]
     );
     patternConfigs = await loadPatternConfigs(pool);
     return res.rows[0];
@@ -547,7 +572,11 @@ async function main(): Promise<void> {
   app.delete<{ Params: { id: string } }>('/patterns/:id', async (req, reply) => {
     const parsedId = z.string().uuid().safeParse(req.params.id);
     if (!parsedId.success) return reply.status(400).send({ error: 'Invalid pattern id' });
-    await pool.query('DELETE FROM pattern_configs WHERE id = $1', [parsedId.data]);
+    const userId = parseUserId(req);
+    await pool.query('DELETE FROM pattern_configs WHERE id = $1 AND user_id = $2', [
+      parsedId.data,
+      userId
+    ]);
     patternConfigs = await loadPatternConfigs(pool);
     return { deleted: true };
   });

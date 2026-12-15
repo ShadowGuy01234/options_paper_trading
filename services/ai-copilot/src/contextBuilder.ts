@@ -1,6 +1,7 @@
 import type { Redis } from 'ioredis';
 import type pg from 'pg';
 import {
+  DEFAULT_LEGACY_USER_ID,
   REDIS_KEYS,
   type Candle,
   type CandleSeriesResponse,
@@ -29,7 +30,8 @@ export async function assembleMarketContext(
   redis: Redis,
   pool: pg.Pool,
   symbol = 'NIFTY 50',
-  mode: 'LIVE' | 'REPLAY' = 'REPLAY'
+  mode: 'LIVE' | 'REPLAY' = 'REPLAY',
+  userId = DEFAULT_LEGACY_USER_ID
 ): Promise<MarketContextBundle> {
   const upper = symbol.toUpperCase();
   const chainSym = upper.includes('BANK')
@@ -98,7 +100,12 @@ export async function assembleMarketContext(
       sl_price: string | null;
       target_price: string | null;
       updated_at: Date;
-    }>('SELECT * FROM positions WHERE mode = $1 AND net_qty <> 0', [mode])
+    }>(
+      `SELECT p.* FROM positions p
+       JOIN accounts a ON a.id = p.account_id
+       WHERE p.mode = $1 AND a.user_id = $2 AND p.net_qty <> 0`,
+      [mode, userId]
+    )
     .catch(() => ({ rows: [] }));
 
   const positions: Position[] = posRes.rows.map((r) => ({
