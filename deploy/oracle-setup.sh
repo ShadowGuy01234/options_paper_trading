@@ -19,8 +19,14 @@ install_docker() {
   if command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update -y
     sudo apt-get install -y ca-certificates curl gnupg lsb-release openssl
-    curl -fsSL https://get.docker.com | sudo sh
-    sudo apt-get install -y docker-compose-plugin || true
+    sudo install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
+    sudo chmod a+r /etc/apt/keyrings/docker.gpg
+    echo \
+      "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
+      $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+    sudo apt-get update -y
+    sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
   elif command -v dnf >/dev/null 2>&1; then
     sudo dnf install -y dnf-plugins-core openssl curl
     sudo dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo || true
@@ -80,8 +86,10 @@ configure_env() {
   set_kv() {
     local key="$1"
     local val="$2"
+    local esc_val
+    esc_val="$(printf '%s' "$val" | sed 's/[&|\\]/\\&/g')"
     if grep -q "^${key}=" .env; then
-      sed -i.bak "s|^${key}=.*|${key}=${val}|" .env && rm -f .env.bak
+      sed -i.bak "s|^${key}=.*|${key}=${esc_val}|" .env && rm -f .env.bak
     else
       echo "${key}=${val}" >> .env
     fi
@@ -104,23 +112,32 @@ configure_env() {
     echo "==> Generated random POSTGRES_PASSWORD."
   fi
 
+  local cur_internal
+  cur_internal="$(grep '^INTERNAL_SERVICE_TOKEN=' .env | cut -d= -f2- || true)"
+  if [ -z "$cur_internal" ]; then
+    set_kv "INTERNAL_SERVICE_TOKEN" "$(openssl rand -hex 24)"
+    echo "==> Generated random INTERNAL_SERVICE_TOKEN."
+  fi
+
   local cur_app
   cur_app="$(grep '^APP_PASSWORD=' .env | cut -d= -f2- || true)"
   if [ -z "$cur_app" ] || [ "$cur_app" = "change-me-strong-password" ] || [ "$cur_app" = "papertrade-dev" ]; then
     if [ -t 0 ]; then
-      read -r -p "Set login password for terminal user 'trader' (leave empty to auto-generate): " user_pass
+      read -r -s -p "Set login password for terminal user 'trader' (leave empty to auto-generate): " user_pass
+      echo ""
       if [ -z "$user_pass" ]; then
         user_pass="$(openssl rand -base64 14 | tr -d '/+=')"
-        echo "==> Generated APP_PASSWORD=${user_pass} (save this cleanly)"
+        echo "==> Auto-generated APP_PASSWORD and saved to .env (chmod 600)."
       fi
       set_kv "APP_PASSWORD" "$user_pass"
     else
       local gen_pass
       gen_pass="$(openssl rand -base64 14 | tr -d '/+=')"
       set_kv "APP_PASSWORD" "$gen_pass"
-      echo "==> Generated APP_PASSWORD=${gen_pass}"
+      echo "==> Auto-generated APP_PASSWORD and saved to .env (chmod 600)."
     fi
   fi
+  chmod 600 .env
 
   if [ -t 0 ]; then
     local cur_site

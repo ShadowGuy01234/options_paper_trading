@@ -12,6 +12,8 @@ services:
       - ./db/migrations:/docker-entrypoint-initdb.d:ro
     networks:
       - paper_trade_net
+    security_opt:
+      - "no-new-privileges:true"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-paper_trade} -d ${POSTGRES_DB:-paper_trade}"]
       interval: 5s
@@ -30,6 +32,8 @@ services:
       - redis_data:/data
     networks:
       - paper_trade_net
+    security_opt:
+      - "no-new-privileges:true"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -64,6 +68,8 @@ services:
         condition: service_healthy
     networks:
       - paper_trade_net
+    security_opt:
+      - "no-new-privileges:true"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4001/healthz"]
       interval: 10s
@@ -96,6 +102,8 @@ services:
         condition: service_healthy
     networks:
       - paper_trade_net
+    security_opt:
+      - "no-new-privileges:true"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4002/healthz"]
       interval: 10s
@@ -121,6 +129,7 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-paper_trade}:${POSTGRES_PASSWORD:-paper_trade_secret}@postgres:5432/${POSTGRES_DB:-paper_trade}
       REDIS_URL: redis://redis:6379
       INITIAL_VIRTUAL_CAPITAL: ${INITIAL_VIRTUAL_CAPITAL:-1000000}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -128,6 +137,8 @@ services:
         condition: service_healthy
     networks:
       - paper_trade_net
+    security_opt:
+      - "no-new-privileges:true"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4003/healthz"]
       interval: 10s
@@ -168,6 +179,8 @@ services:
         condition: service_healthy
     networks:
       - paper_trade_net
+    security_opt:
+      - "no-new-privileges:true"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
@@ -200,6 +213,7 @@ services:
       APP_USERNAME: ${APP_USERNAME:-trader}
       APP_PASSWORD: ${APP_PASSWORD:-papertrade-dev}
       JWT_SECRET: ${JWT_SECRET:-dev-only-jwt-secret-change-for-production-oracle-vps}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
     depends_on:
       redis:
         condition: service_healthy
@@ -213,6 +227,8 @@ services:
         condition: service_healthy
     networks:
       - paper_trade_net
+    security_opt:
+      - "no-new-privileges:true"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4000/healthz"]
       interval: 10s
@@ -242,6 +258,8 @@ services:
         condition: service_healthy
     networks:
       - paper_trade_net
+    security_opt:
+      - "no-new-privileges:true"
     deploy:
       resources:
         limits:
