@@ -15,7 +15,8 @@ function findRootsInRange(
   fn: (s: number) => number,
   minS: number,
   maxS: number,
-  steps = 300
+  steps = 300,
+  dedupTolerance = 1
 ): number[] {
   const roots: number[] = [];
   const step = (maxS - minS) / steps;
@@ -25,9 +26,7 @@ function findRootsInRange(
   for (let i = 1; i <= steps; i++) {
     const x = minS + i * step;
     const y = fn(x);
-    if (Math.abs(y) < 1e-3) {
-      roots.push(Number(x.toFixed(2)));
-    } else if ((prevY < 0 && y > 0) || (prevY > 0 && y < 0)) {
+    if ((prevY < 0 && y > 0) || (prevY > 0 && y < 0)) {
       let lo = prevX;
       let hi = x;
       let yLo = prevY;
@@ -42,12 +41,14 @@ function findRootsInRange(
         }
       }
       roots.push(Number((0.5 * (lo + hi)).toFixed(2)));
+    } else if (Math.abs(y) < 1e-3 && Math.abs(prevY) >= 1e-3) {
+      roots.push(Number(x.toFixed(2)));
     }
     prevX = x;
     prevY = y;
   }
 
-  return roots.filter((val, idx, arr) => idx === 0 || Math.abs(val - arr[idx - 1]!) > 1);
+  return roots.filter((val, idx, arr) => idx === 0 || Math.abs(val - arr[idx - 1]!) > dedupTolerance);
 }
 
 function pickNearest(values: number[], spot: number): number | null {
@@ -130,15 +131,23 @@ export function calculateBreakeven(req: BreakevenRequest, nowMs = Date.now()): B
     return modelValue - netEntryCost - estimatedRoundTripFees;
   };
 
-  const minS = Math.max(10, spot * 0.7);
-  const maxS = spot * 1.3;
+  let minStrike = spot;
+  let maxStrike = spot;
+  for (const { leg } of legMeta) {
+    if (leg.strike < minStrike) minStrike = leg.strike;
+    if (leg.strike > maxStrike) maxStrike = leg.strike;
+  }
+  const minS = Math.max(10, minStrike * 0.7);
+  const maxS = maxStrike * 1.3;
+  const dedupTol = Math.max(0.05, spot * 1e-4);
 
-  const expiryBreakevens = findRootsInRange(expiryPnlAt, minS, maxS, 400);
+  const expiryBreakevens = findRootsInRange(expiryPnlAt, minS, maxS, 400, dedupTol);
   const horizonBreakevens = findRootsInRange(
     (s) => horizonPnlAt(s, req.ivShiftPct),
     minS,
     maxS,
-    400
+    400,
+    dedupTol
   );
 
   const nearestExpiryBreakeven = pickNearest(expiryBreakevens, spot);

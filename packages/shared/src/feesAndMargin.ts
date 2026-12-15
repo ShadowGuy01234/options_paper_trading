@@ -71,9 +71,10 @@ export interface MarginCalculationInput {
  */
 export function calculateRequiredMargin(input: MarginCalculationInput): number {
   const round2 = (v: number): number => Number(v.toFixed(2));
+  if (input.qty <= 0 || input.price < 0) return 0;
 
   if (input.instrumentType === 'EQUITY') {
-    // 20% intraday-style margin for equity positions
+    // 25% intraday-style margin for short equity positions; full notional for long
     return round2(input.price * input.qty * (input.side === 'BUY' ? 1 : 0.25));
   }
 
@@ -87,21 +88,31 @@ export function calculateRequiredMargin(input: MarginCalculationInput): number {
   const atmBuffer = Math.max(0, 1 - distanceRatio * 5) * input.spot * input.qty * 0.03;
   const nakedMargin = baseSpan + atmBuffer;
 
-  const hedgeLeg = (input.existingPositions ?? []).find(
-    (p) =>
-      p.netQty > 0 &&
-      p.underlying.toUpperCase() === input.underlying.toUpperCase() &&
-      p.expiry === input.expiry &&
-      p.optionType === input.optionType
-  );
+  if (input.strike != null) {
+    const hedgeLegs = (input.existingPositions ?? [])
+      .filter(
+        (p) =>
+          p.netQty > 0 &&
+          p.strike !== null &&
+          p.underlying.toUpperCase() === input.underlying.toUpperCase() &&
+          p.expiry === input.expiry &&
+          p.optionType === input.optionType
+      )
+      .sort((a, b) => Math.abs(input.strike! - a.strike!) - Math.abs(input.strike! - b.strike!));
 
-  if (hedgeLeg && hedgeLeg.strike !== null && input.strike != null) {
-    const hedgedQty = Math.min(input.qty, hedgeLeg.netQty);
-    const unhedgedQty = input.qty - hedgedQty;
-    const maxSpreadLoss = Math.abs(input.strike - hedgeLeg.strike) * hedgedQty;
-    const spreadMargin = Math.max(maxSpreadLoss, hedgedQty * input.spot * 0.035);
-    const unhedgedMargin = (nakedMargin / input.qty) * unhedgedQty;
-    return round2(Math.min(nakedMargin, spreadMargin + unhedgedMargin));
+    if (hedgeLegs.length > 0) {
+      let remaining = input.qty;
+      let spreadMargin = 0;
+      for (const leg of hedgeLegs) {
+        if (remaining <= 0) break;
+        const used = Math.min(remaining, leg.netQty);
+        const maxSpreadLoss = Math.abs(input.strike - leg.strike!) * used;
+        spreadMargin += Math.max(maxSpreadLoss, used * input.spot * 0.035);
+        remaining -= used;
+      }
+      const unhedgedMargin = (nakedMargin / input.qty) * remaining;
+      return round2(Math.min(nakedMargin, spreadMargin + unhedgedMargin));
+    }
   }
 
   return round2(nakedMargin);

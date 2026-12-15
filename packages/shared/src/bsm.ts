@@ -52,7 +52,10 @@ export function parseExpiryTimestampMs(expiry: string): number {
   const nseMatch = /^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/.exec(expiry.trim());
   if (nseMatch) {
     const [, dayStr, monStr, yearStr] = nseMatch;
-    const month = MONTHS[monStr ?? ''];
+    const normalizedMon = monStr
+      ? monStr.charAt(0).toUpperCase() + monStr.slice(1).toLowerCase()
+      : '';
+    const month = MONTHS[normalizedMon];
     if (month !== undefined) {
       return Date.UTC(Number(yearStr), month, Number(dayStr), 10, 0, 0, 0);
     }
@@ -158,17 +161,18 @@ export function solveImpliedVolatility(input: SolveIvInput): number {
   let low = 0.01;
   let high = 5.0;
   let sigma = 0.2;
+  const sqrtT = Math.sqrt(T);
 
   for (let i = 0; i < 40; i++) {
-    const res = bsmPriceAndGreeks({
-      spot: S,
-      strike: K,
-      timeYears: T,
-      rate: r,
-      volatility: sigma,
-      optionType: input.optionType
-    });
-    const diff = res.theoreticalPrice - input.marketPrice;
+    const volSqrtT = sigma * sqrtT;
+    const d1 = (Math.log(S / K) + (r + 0.5 * sigma * sigma) * T) / volSqrtT;
+    const d2 = d1 - volSqrtT;
+    const theo =
+      input.optionType === 'CE'
+        ? S * normCdf(d1) - K * discount * normCdf(d2)
+        : K * discount * (1 - normCdf(d2)) - S * (1 - normCdf(d1));
+
+    const diff = theo - input.marketPrice;
     if (Math.abs(diff) < 1e-4) {
       return Number(sigma.toFixed(4));
     }
@@ -179,7 +183,7 @@ export function solveImpliedVolatility(input: SolveIvInput): number {
       low = sigma;
     }
 
-    const vegaRaw = res.vega * 100;
+    const vegaRaw = S * normPdf(d1) * sqrtT;
     if (vegaRaw > 1e-5) {
       const candidate = sigma - diff / vegaRaw;
       sigma = candidate > low && candidate < high ? candidate : 0.5 * (low + high);
