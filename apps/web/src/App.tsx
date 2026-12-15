@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   Account,
   BreakevenResult,
@@ -28,8 +28,14 @@ import {
   type ChartTheme
 } from './components/chart/CandleWorkspace';
 import type { SelectedOptionLeg } from './components/options/OptionChain';
-import { MacroDrawer } from './components/macro/MacroDrawer';
-import { CustomPatternModal } from './components/patterns/CustomPatternModal';
+const MacroDrawer = lazy(() =>
+  import('./components/macro/MacroDrawer').then((m) => ({ default: m.MacroDrawer }))
+);
+const CustomPatternModal = lazy(() =>
+  import('./components/patterns/CustomPatternModal').then((m) => ({
+    default: m.CustomPatternModal
+  }))
+);
 import type { AiAlertItem } from './components/ai/CopilotDrawer';
 import {
   loadWorkspacePrefs,
@@ -184,11 +190,37 @@ export default function App() {
     await loadTradingState(resolvedMode).catch(() => undefined);
   }, [activeSymbol, chainSymbol, selectedExpiry, timeframe, loadTradingState]);
 
+  const activeSymbolRef = useRef(activeSymbol);
+  const chainSymbolRef = useRef(chainSymbol);
+  const selectedExpiryRef = useRef(selectedExpiry);
+  const timeframeRef = useRef(timeframe);
+  const modeRef = useRef(mode);
+  const loadTradingStateRef = useRef(loadTradingState);
+
+  activeSymbolRef.current = activeSymbol;
+  chainSymbolRef.current = chainSymbol;
+  selectedExpiryRef.current = selectedExpiry;
+  timeframeRef.current = timeframe;
+  modeRef.current = mode;
+  loadTradingStateRef.current = loadTradingState;
+
+  useEffect(() => {
+    const onUnauth = () => setToken('');
+    window.addEventListener('pt:unauthorized', onUnauth);
+    return () => window.removeEventListener('pt:unauthorized', onUnauth);
+  }, []);
+
   useEffect(() => {
     if (!token) return;
     let cancelled = false;
     void bootstrap(() => cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [token, bootstrap]);
 
+  useEffect(() => {
+    if (!token) return;
     const disconnect = connectGatewayWs(
       token,
       (frame) => {
@@ -200,7 +232,10 @@ export default function App() {
           if (env.payload) setMacro(env.payload);
         } else if (frame.type === 'chain') {
           const ch = frame.data as OptionChainAnalytics;
-          if (ch.symbol === chainSymbol && (!selectedExpiry || ch.expiry === selectedExpiry)) {
+          if (
+            ch.symbol === chainSymbolRef.current &&
+            (!selectedExpiryRef.current || ch.expiry === selectedExpiryRef.current)
+          ) {
             setChain(ch);
             if (ch.recentOiShifts && ch.recentOiShifts.length > 0) {
               setOiShifts(ch.recentOiShifts);
@@ -208,7 +243,7 @@ export default function App() {
           }
         } else if (frame.type === 'oi_shifts') {
           const sig = frame.data as OiShiftSignal;
-          if (sig.symbol === chainSymbol) {
+          if (sig.symbol === chainSymbolRef.current) {
             setOiShifts((prev) =>
               prev.some((x) => x.id === sig.id) ? prev : [...prev.slice(-39), sig]
             );
@@ -220,7 +255,11 @@ export default function App() {
             candle: Candle;
             indicator?: IndicatorSnapshot;
           };
-          if (upd.symbol === activeSymbol && upd.timeframe === timeframe && upd.candle) {
+          if (
+            upd.symbol === activeSymbolRef.current &&
+            upd.timeframe === timeframeRef.current &&
+            upd.candle
+          ) {
             setCandles((prev) => {
               const last = prev[prev.length - 1];
               if (!last || upd.candle.ts < last.ts) return prev;
@@ -255,18 +294,15 @@ export default function App() {
             ]);
           }
         } else if (frame.type === 'orders') {
-          void loadTradingState(mode);
+          void loadTradingStateRef.current(modeRef.current);
         }
       },
       setRttMs,
       setWsConnected
     );
 
-    return () => {
-      cancelled = true;
-      disconnect();
-    };
-  }, [token, activeSymbol, chainSymbol, selectedExpiry, timeframe, mode, bootstrap, loadTradingState]);
+    return disconnect;
+  }, [token]);
 
   // Ctrl+K shortcut toggles AI Co-Pilot tab in the right dock
   useEffect(() => {
@@ -547,21 +583,24 @@ export default function App() {
         }}
       />
 
-      <MacroDrawer open={macroOpen} onClose={() => setMacroOpen(false)} macro={macro} />
-
-      <CustomPatternModal
-        open={patternModalOpen}
-        onClose={() => setPatternModalOpen(false)}
-        patterns={patterns}
-        onSave={async (input) => {
-          await api.savePattern(input);
-          setPatterns(await api.getPatterns());
-        }}
-        onDelete={async (id) => {
-          await api.deletePattern(id);
-          setPatterns(await api.getPatterns());
-        }}
-      />
+      <Suspense fallback={null}>
+        {macroOpen && <MacroDrawer open={macroOpen} onClose={() => setMacroOpen(false)} macro={macro} />}
+        {patternModalOpen && (
+          <CustomPatternModal
+            open={patternModalOpen}
+            onClose={() => setPatternModalOpen(false)}
+            patterns={patterns}
+            onSave={async (input) => {
+              await api.savePattern(input);
+              setPatterns(await api.getPatterns());
+            }}
+            onDelete={async (id) => {
+              await api.deletePattern(id);
+              setPatterns(await api.getPatterns());
+            }}
+          />
+        )}
+      </Suspense>
     </WorkspaceShell>
   );
 }

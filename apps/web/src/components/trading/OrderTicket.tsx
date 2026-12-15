@@ -1,8 +1,12 @@
 import { useEffect, useState } from 'react';
 import {
+  calculateBreakeven,
   calculateExecutionCharges,
   calculateRequiredMargin,
+  DEFAULT_RISK_FREE_RATE,
   getLotSize,
+  timeToExpiryYears,
+  whatIfOptionPrice,
   type BreakevenResult,
   type CreateOrderInput,
   type OrderSide,
@@ -81,7 +85,7 @@ export function OrderTicket({
   const qty = Math.max(1, lots) * lotSize;
   const entryPrice = selectedLeg?.quote.lastPrice ?? 0;
 
-  // Live BSM Breakeven calculation
+  // Live BSM Breakeven calculation (local 0ms via @paper-trade/shared)
   useEffect(() => {
     if (!selectedLeg || spot <= 0) {
       setBreakeven(null);
@@ -89,54 +93,48 @@ export function OrderTicket({
       return;
     }
 
-    let cancelled = false;
-    void api
-      .calcBreakeven({
-        spot,
-        horizonHours: 2,
-        ivShiftPct: -1.5,
-        legs: [
-          {
-            side,
-            optionType: selectedLeg.optionType,
-            strike: selectedLeg.strike,
-            expiry: selectedLeg.expiry,
-            qty,
-            entryPrice:
-              orderType === 'LIMIT' && Number(limitPrice) > 0 ? Number(limitPrice) : entryPrice,
-            iv: Math.max(0.05, selectedLeg.quote.impliedVolatility / 100)
-          }
-        ]
-      })
-      .then((res) => {
-        if (!cancelled) {
-          setBreakeven(res);
-          onBreakevenComputed(res);
+    const res = calculateBreakeven({
+      spot,
+      horizonHours: 2,
+      ivShiftPct: -1.5,
+      legs: [
+        {
+          side,
+          optionType: selectedLeg.optionType,
+          strike: selectedLeg.strike,
+          expiry: selectedLeg.expiry,
+          qty,
+          entryPrice:
+            orderType === 'LIMIT' && Number(limitPrice) > 0 ? Number(limitPrice) : entryPrice,
+          iv: Math.max(0.05, selectedLeg.quote.impliedVolatility / 100)
         }
-      })
-      .catch(() => undefined);
-
-    return () => {
-      cancelled = true;
-    };
+      ]
+    });
+    setBreakeven(res);
+    onBreakevenComputed(res);
   }, [selectedLeg, side, qty, orderType, limitPrice, entryPrice, spot, onBreakevenComputed]);
 
-  // Live What-If calculation inside modal
+  // Live What-If calculation inside modal (local 0ms)
   useEffect(() => {
     if (!whatIfOpen || !selectedLeg || spot <= 0) return;
-    void api
-      .calcWhatIf({
-        spot,
-        strike: selectedLeg.strike,
-        expiry: selectedLeg.expiry,
-        volatility: Math.max(0.05, selectedLeg.quote.impliedVolatility / 100),
-        optionType: selectedLeg.optionType,
-        spotShift,
-        hoursElapsed,
-        ivShiftPct
-      })
-      .then(setWhatIfPrice)
-      .catch(() => undefined);
+    const t = timeToExpiryYears(selectedLeg.expiry);
+    const res = whatIfOptionPrice({
+      spot,
+      strike: selectedLeg.strike,
+      timeYears: t,
+      rate: DEFAULT_RISK_FREE_RATE,
+      volatility: Math.max(0.05, selectedLeg.quote.impliedVolatility / 100),
+      optionType: selectedLeg.optionType,
+      spotShift,
+      hoursElapsed,
+      ivShiftPct
+    });
+    setWhatIfPrice({
+      theoreticalPrice: res.theoreticalPrice,
+      delta: res.delta,
+      thetaPerHour: res.thetaPerHour,
+      vega: res.vega
+    });
   }, [whatIfOpen, selectedLeg, spot, spotShift, hoursElapsed, ivShiftPct]);
 
   if (!selectedLeg) {

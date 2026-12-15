@@ -44,6 +44,10 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const text = await res.text();
   const data = text ? JSON.parse(text) : {};
   if (!res.ok) {
+    if (res.status === 401 && path !== '/api/auth/login') {
+      clearStoredToken();
+      window.dispatchEvent(new Event('pt:unauthorized'));
+    }
     throw new Error((data as { error?: string }).error ?? `Request failed (${res.status})`);
   }
   return data as T;
@@ -274,6 +278,7 @@ export function connectGatewayWs(
   let ws: WebSocket | null = null;
   let pingTimer: number | null = null;
   let retryTimer: number | null = null;
+  let retryDelayMs = 2500;
 
   const openSocket = () => {
     if (closed) return;
@@ -281,7 +286,9 @@ export function connectGatewayWs(
     ws = new WebSocket(`${proto}://${window.location.host}/ws?token=${encodeURIComponent(token)}`);
 
     ws.onopen = () => {
+      retryDelayMs = 2500;
       onStatus(true);
+      if (pingTimer) clearInterval(pingTimer);
       pingTimer = window.setInterval(() => {
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ pingTs: Date.now() }));
@@ -302,11 +309,20 @@ export function connectGatewayWs(
       }
     };
 
+    ws.onerror = () => {
+      // onclose will handle reconnect
+    };
+
     ws.onclose = () => {
       onStatus(false);
-      if (pingTimer) clearInterval(pingTimer);
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
       if (!closed) {
-        retryTimer = window.setTimeout(openSocket, 2500);
+        const jitter = Math.floor(Math.random() * 500);
+        retryTimer = window.setTimeout(openSocket, retryDelayMs + jitter);
+        retryDelayMs = Math.min(30_000, Math.round(retryDelayMs * 1.6));
       }
     };
   };
