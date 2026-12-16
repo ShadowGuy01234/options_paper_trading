@@ -51,11 +51,11 @@ export class ReplayDriver {
     this.seqCursor = 0;
     if (this.seqIndex.length > 0) {
       const first = this.seqIndex[0]!;
-      this.status.currentSeq = first.seq;
+      this.status.currentSeq = 1;
       this.status.currentTimestamp = first.recordedAt;
       return;
     }
-    this.status.currentSeq = this.rows[0]?.seq ?? 0;
+    this.status.currentSeq = this.rows.length > 0 ? 1 : 0;
     this.status.currentTimestamp = this.rows[0]
       ? new Date(this.rows[0].recorded_at).toISOString()
       : null;
@@ -111,7 +111,7 @@ export class ReplayDriver {
 
     this.status.sessionDate = sessionDate;
     this.status.totalSeq = this.seqIndex.length;
-    this.status.currentSeq = this.seqIndex[0]?.seq ?? 0;
+    this.status.currentSeq = this.seqIndex.length > 0 ? 1 : 0;
     this.status.currentTimestamp = this.seqIndex[0]?.recordedAt ?? null;
   }
 
@@ -179,7 +179,7 @@ export class ReplayDriver {
     }
 
     const nowIso = new Date().toISOString();
-    this.status.currentSeq = entry.seq;
+    this.status.currentSeq = this.seqCursor;
     this.status.currentTimestamp = entry.recordedAt;
 
     return res.rows.map((row) => ({

@@ -54,10 +54,14 @@ function aggregatePointsToBars(
   return Array.from(map.values()).sort((a, b) => a.tsSec - b.tsSec);
 }
 
-async function fetchYahooDailyBars(yahooTicker: string, range = '2y'): Promise<SeedBar[]> {
+async function fetchYahooBars(
+  yahooTicker: string,
+  range = '2y',
+  interval: '1d' | '1h' | '15m' | '5m' | '1m' = '1d'
+): Promise<SeedBar[]> {
   try {
     const res = await fetch(
-      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooTicker)}?range=${range}&interval=1d`,
+      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooTicker)}?range=${range}&interval=${interval}`,
       {
         signal: AbortSignal.timeout(8000),
         headers: { 'User-Agent': UA, Accept: 'application/json' }
@@ -95,14 +99,19 @@ async function fetchYahooDailyBars(yahooTicker: string, range = '2y'): Promise<S
       const v = quote.volume?.[i];
       if (!ts || o == null || h == null || l == null || c == null || c <= 0) continue;
       // Align daily candle timestamp to IST midnight (00:00 IST) to match CandleAggregator 1D buckets
-      const dayBucket = istDayBucket(ts);
+      const barTs = interval === '1d' ? istDayBucket(ts) : ts;
+      const open = Number(o.toFixed(2));
+      const high = Number(h.toFixed(2));
+      const low = Number(l.toFixed(2));
+      const close = Number(c.toFixed(2));
+      const estVol = Math.max(25_000, Math.round(Math.max(1, high - low) * 2_500));
       bars.push({
-        tsSec: dayBucket,
-        open: Number(o.toFixed(2)),
-        high: Number(h.toFixed(2)),
-        low: Number(l.toFixed(2)),
-        close: Number(c.toFixed(2)),
-        volume: v && v > 0 ? Math.round(v) : 150_000
+        tsSec: barTs,
+        open,
+        high,
+        low,
+        close,
+        volume: v && v > 0 ? Math.round(v) : estVol
       });
     }
     return bars;
@@ -253,9 +262,9 @@ async function seed(): Promise<void> {
       fetchNsePoints('NIFTY 50', '1Y'),
       fetchNsePoints('NIFTY BANK', '1Y'),
       fetchNsePoints('NIFTY FIN SERVICE', '1Y'),
-      fetchYahooDailyBars('^NSEI', '2y'),
-      fetchYahooDailyBars('^NSEBANK', '2y'),
-      fetchYahooDailyBars('NIFTY_FIN_SERVICE.NS', '2y'),
+      fetchYahooBars('^NSEI', '2y', '1d'),
+      fetchYahooBars('^NSEBANK', '2y', '1d'),
+      fetchYahooBars('NIFTY_FIN_SERVICE.NS', '2y', '1d'),
       fetchNearestExpiries('NIFTY'),
       fetchNearestExpiries('BANKNIFTY'),
       fetchNearestExpiries('FINNIFTY')
@@ -278,19 +287,26 @@ async function seed(): Promise<void> {
 
     // Insert multi-timeframe bars for NIFTY 50, NIFTY BANK, NIFTY FIN SERVICE
     const rawBySymbol = [
-      { symbol: 'NIFTY 50', intraday: nifty1d, dailyNse: nifty1y, dailyOhlc: nifty2y },
-      { symbol: 'NIFTY BANK', intraday: bank1d, dailyNse: bank1y, dailyOhlc: bank2y },
-      { symbol: 'NIFTY FIN SERVICE', intraday: fin1d, dailyNse: fin1y, dailyOhlc: fin2y }
+      { symbol: 'NIFTY 50', yahoo: '^NSEI', intraday: nifty1d, dailyNse: nifty1y, dailyOhlc: nifty2y },
+      { symbol: 'NIFTY BANK', yahoo: '^NSEBANK', intraday: bank1d, dailyNse: bank1y, dailyOhlc: bank2y },
+      { symbol: 'NIFTY FIN SERVICE', yahoo: 'NIFTY_FIN_SERVICE.NS', intraday: fin1d, dailyNse: fin1y, dailyOhlc: fin2y }
     ];
 
     for (const item of rawBySymbol) {
-      for (const [tf, sec] of [
-        ['1m', 60],
-        ['5m', 300],
-        ['15m', 900],
-        ['1h', 3600]
+      for (const [tf, sec, range] of [
+        ['1m', 60, '2d'],
+        ['5m', 300, '5d'],
+        ['15m', 900, '15d'],
+        ['1h', 3600, '60d']
       ] as const) {
-        const bars = aggregatePointsToBars(item.intraday, sec);
+        const yahooBars = await fetchYahooBars(item.yahoo, range, tf);
+        const fallbackBars = aggregatePointsToBars(item.intraday, sec);
+        const barMap = new Map<number, SeedBar>();
+        for (const b of yahooBars) barMap.set(b.tsSec, b);
+        for (const b of fallbackBars) {
+          if (!barMap.has(b.tsSec)) barMap.set(b.tsSec, b);
+        }
+        const bars = Array.from(barMap.values()).sort((a, b) => a.tsSec - b.tsSec);
         let cumPv = 0;
         let cumVol = 0;
         for (const b of bars) {

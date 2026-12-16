@@ -171,16 +171,21 @@ export class NseAdapter {
 
   async fetchAllIndices(): Promise<IndexQuote[]> {
     const raw = await this.getJson<{ data?: Array<Record<string, unknown>> }>('/api/allIndices');
-    return (raw.data ?? []).map((row) => ({
-      symbol: String(row.index ?? ''),
-      last: Number(row.last ?? 0),
-      open: Number(row.open ?? 0),
-      high: Number(row.high ?? 0),
-      low: Number(row.low ?? 0),
-      previousClose: Number(row.previousClose ?? 0),
-      variation: Number(row.variation ?? 0),
-      percentChange: Number(row.percentChange ?? 0)
-    }));
+    return (raw.data ?? []).map((row) => {
+      const rawName = String(row.index ?? '').trim();
+      const symbol =
+        rawName.toUpperCase() === 'NIFTY FINANCIAL SERVICES' ? 'NIFTY FIN SERVICE' : rawName;
+      return {
+        symbol,
+        last: Number(row.last ?? 0),
+        open: Number(row.open ?? 0),
+        high: Number(row.high ?? 0),
+        low: Number(row.low ?? 0),
+        previousClose: Number(row.previousClose ?? 0),
+        variation: Number(row.variation ?? 0),
+        percentChange: Number(row.percentChange ?? 0)
+      };
+    });
   }
 
   async fetchMarketStatus(): Promise<NseMarketStatusResult> {

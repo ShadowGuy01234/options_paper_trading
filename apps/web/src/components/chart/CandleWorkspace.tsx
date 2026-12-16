@@ -96,11 +96,16 @@ const IST_DAY_MONTH = new Intl.DateTimeFormat('en-IN', {
   month: 'short'
 });
 
-const IST_MONTH_YEAR = new Intl.DateTimeFormat('en-IN', {
+const IST_MONTH_SHORT = new Intl.DateTimeFormat('en-IN', {
   timeZone: 'Asia/Kolkata',
-  month: 'short',
-  year: '2-digit'
+  month: 'short'
 });
+
+function formatMonthYearShort(d: Date): string {
+  const m = IST_MONTH_SHORT.format(d);
+  const y = IST_YEAR.format(d).slice(-2);
+  return `${m} '${y}`;
+}
 
 const IST_YEAR = new Intl.DateTimeFormat('en-IN', {
   timeZone: 'Asia/Kolkata',
@@ -366,7 +371,15 @@ export const CandleWorkspace = memo(function CandleWorkspace({
   const pendingQuickRangeRef = useRef<number | null>(null);
   const viewportStoreRef = useRef<Record<string, SavedViewport>>(readStoredViewports());
 
-  const cleanCandles = useMemo(() => sanitizeCandles(candles), [candles]);
+  const cleanCandles = useMemo(
+    () =>
+      sanitizeCandles(
+        candles.filter(
+          (c) => c.symbol.toUpperCase() === symbol.toUpperCase() && c.timeframe === timeframe
+        )
+      ),
+    [candles, symbol, timeframe]
+  );
   const cleanIndicators = useMemo(() => sanitizeIndicators(indicators), [indicators]);
 
   const candlesRef = useRef<Candle[]>(cleanCandles);
@@ -650,14 +663,14 @@ export const CandleWorkspace = memo(function CandleWorkspace({
       rightPriceScale: {
         borderColor: palette.border,
         autoScale: true,
-        scaleMargins: { top: 0.14, bottom: 0.18 },
-        minimumWidth: 74
+        scaleMargins: { top: 0.16, bottom: 0.16 },
+        minimumWidth: 82
       },
       timeScale: {
         borderColor: palette.border,
         rightOffset: 10,
         barSpacing: 12,
-        minBarSpacing: 3.5,
+        minBarSpacing: 1.0,
         timeVisible: timeframeRef.current !== '1D',
         secondsVisible: false,
         shiftVisibleRangeOnNewBar: true,
@@ -668,7 +681,7 @@ export const CandleWorkspace = memo(function CandleWorkspace({
             return IST_YEAR.format(d);
           }
           if (tickMarkType === TickMarkType.Month) {
-            return IST_MONTH_YEAR.format(d);
+            return formatMonthYearShort(d);
           }
           if (timeframeRef.current === '1D' || tickMarkType === TickMarkType.DayOfMonth) {
             return IST_DAY_MONTH.format(d);
@@ -720,7 +733,7 @@ export const CandleWorkspace = memo(function CandleWorkspace({
       lastValueVisible: false,
       priceLineVisible: false
     });
-    volSeries.priceScale().applyOptions({ scaleMargins: { top: 0.86, bottom: 0 } });
+    volSeries.priceScale().applyOptions({ scaleMargins: { top: 0.88, bottom: 0 } });
 
     const ema9 = chart.addLineSeries({
       color: '#2563EB',
@@ -1156,9 +1169,8 @@ export const CandleWorkspace = memo(function CandleWorkspace({
               to: cleanCandles.length + 8
             });
             scrolledAwayRef.current = false;
-            scrolledAwayRef.current = false;
-        setScrolledAway(false);
-        scheduleOverlaySync();
+            setScrolledAway(false);
+            scheduleOverlaySync();
             chart.timeScale().applyOptions({ shiftVisibleRangeOnNewBar: !holdPositionRef.current });
           } else if (savedInBounds && saved) {
             chart.timeScale().setVisibleLogicalRange({ from: saved.from, to: saved.to });
@@ -1180,13 +1192,25 @@ export const CandleWorkspace = memo(function CandleWorkspace({
               to: cleanCandles.length + 8
             });
             scrolledAwayRef.current = false;
-            scrolledAwayRef.current = false;
-        setScrolledAway(false);
-        scheduleOverlaySync();
+            setScrolledAway(false);
+            scheduleOverlaySync();
             chart.timeScale().applyOptions({ shiftVisibleRangeOnNewBar: !holdPositionRef.current });
           }
-        } else if (shouldHold && !isPointerHoldingRef.current && isValidLogicalRange(prevRange)) {
+        } else if (
+          shouldHold &&
+          !isPointerHoldingRef.current &&
+          isValidLogicalRange(prevRange) &&
+          prevRange.from < cleanCandles.length - 2
+        ) {
           chart.timeScale().setVisibleLogicalRange(prevRange);
+        } else if (prevRange && prevRange.from >= cleanCandles.length - 2) {
+          const visible = Math.min(60, cleanCandles.length);
+          chart.timeScale().setVisibleLogicalRange({
+            from: Math.max(-2, cleanCandles.length - visible),
+            to: cleanCandles.length + 8
+          });
+          scrolledAwayRef.current = false;
+          setScrolledAway(false);
         }
 
         loadedSeriesKeyRef.current = seriesKey;
@@ -1290,7 +1314,13 @@ export const CandleWorkspace = memo(function CandleWorkspace({
               e21.update({ time: item.ts as UTCTimestamp, value: item.ema21 });
             }
           }
-          if (showOverlays && showVwap && typeof item.vwap === 'number' && Number.isFinite(item.vwap)) {
+          if (
+            showOverlays &&
+            showVwap &&
+            timeframe !== '1D' &&
+            typeof item.vwap === 'number' &&
+            Number.isFinite(item.vwap)
+          ) {
             vw.update({ time: item.ts as UTCTimestamp, value: item.vwap });
           }
           if (showOverlays && showBb) {
@@ -1318,7 +1348,7 @@ export const CandleWorkspace = memo(function CandleWorkspace({
             : []
         );
         vw.setData(
-          showVwap && showOverlays
+          showVwap && showOverlays && timeframe !== '1D'
             ? cleanIndicators
                 .filter((i) => typeof i.vwap === 'number' && Number.isFinite(i.vwap))
                 .map((i) => ({ time: i.ts as UTCTimestamp, value: i.vwap! }))
@@ -1369,10 +1399,11 @@ export const CandleWorkspace = memo(function CandleWorkspace({
     const markers: SeriesMarker<Time>[] = [];
     const seenPatternTs = new Set<number>();
     for (const m of patternMarkers) {
-      if (m.ts < minTs || m.ts > maxTs || seenPatternTs.has(m.ts)) continue;
-      seenPatternTs.add(m.ts);
+      const mTs = Number(m.ts);
+      if (!Number.isFinite(mTs) || mTs < minTs || mTs > maxTs || seenPatternTs.has(mTs)) continue;
+      seenPatternTs.add(mTs);
       markers.push({
-        time: m.ts as UTCTimestamp,
+        time: mTs as UTCTimestamp,
         position: m.direction === 'BEARISH' ? 'aboveBar' : 'belowBar',
         color:
           m.direction === 'BEARISH' ? p.down : m.direction === 'BULLISH' ? p.up : '#2563EB',
@@ -1381,11 +1412,13 @@ export const CandleWorkspace = memo(function CandleWorkspace({
       });
     }
 
-    if (showOiShifts && oiShifts.length > 0) {
+    if (showOiShifts && oiShifts.length > 0 && timeframe !== '1D') {
       const seenOiKey = new Set<string>();
-      for (const sig of oiShifts) {
+      for (const sig of oiShifts.slice(-6)) {
         const barTs = snapTsToCandle(sig.ts, cleanCandles);
-        if (barTs === null || barTs < minTs || barTs > maxTs) continue;
+        if (barTs === null || barTs < minTs || barTs > maxTs || Math.abs(sig.ts - barTs) > 3600) {
+          continue;
+        }
         const dedupKey = `${barTs}:${sig.kind}:${sig.strike}`;
         if (seenOiKey.has(dedupKey)) continue;
         seenOiKey.add(dedupKey);
@@ -1979,10 +2012,10 @@ export const CandleWorkspace = memo(function CandleWorkspace({
 
           <button
             onClick={toggleHoldPosition}
-            className={`w-8 h-8 rounded flex items-center justify-center transition-colors ${
+            className={`w-8 h-8 rounded flex items-center justify-center border transition-colors ${
               holdPosition
-                ? 'bg-cobalt/12 text-cobalt'
-                : 'hover:bg-elevated hover:text-ink-primary'
+                ? 'bg-cobalt/10 text-cobalt border-cobalt/30'
+                : 'border-transparent hover:bg-elevated hover:text-ink-primary'
             }`}
             title="Lock / Hold Chart Viewport Position"
           >
@@ -2067,7 +2100,7 @@ export const CandleWorkspace = memo(function CandleWorkspace({
                 {showOverlays && showEma && activeInd?.ema21 !== undefined && (
                   <span className="text-amber-text">EMA21 {activeInd.ema21.toFixed(1)}</span>
                 )}
-                {showOverlays && showVwap && activeInd?.vwap !== undefined && (
+                {showOverlays && showVwap && timeframe !== '1D' && activeInd?.vwap !== undefined && (
                   <span className="text-purple-600 dark:text-purple-400">
                     VWAP {activeInd.vwap.toFixed(1)}
                   </span>
@@ -2154,7 +2187,7 @@ export const CandleWorkspace = memo(function CandleWorkspace({
               const isBear = latest.direction === 'BEARISH';
               return (
                 <div
-                  className={`absolute top-2 right-24 z-10 max-w-sm bg-surface/95 border rounded-md px-3 py-2 shadow-sm flex items-start gap-2.5 text-xs ${
+                  className={`absolute bottom-8 left-3 z-10 max-w-sm bg-surface/95 border rounded-md px-3 py-2 shadow-sm flex items-start gap-2.5 text-xs ${
                     isBear ? 'border-bear/40' : 'border-bull/40'
                   }`}
                 >

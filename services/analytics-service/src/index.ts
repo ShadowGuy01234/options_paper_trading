@@ -200,22 +200,36 @@ async function main(): Promise<void> {
     if (envelope.type === 'BACKFILL') {
       const sym = envelope.symbol.toUpperCase();
       const body = envelope.payload as {
+        candlesByTf?: Partial<Record<Timeframe, Candle[]>>;
         intraday?: Array<{ ts: number; value: number }>;
         daily?: Array<{ ts: number; value: number }>;
       };
       for (const tf of SUPPORTED_TIMEFRAMES) {
         liveAggregator.resetSeriesForReplay(sym, tf);
-      }
-      for (const pt of body.daily ?? []) {
-        if (pt.value > 0) {
-          liveAggregator.ingestDailyTick(sym, pt.value, pt.ts, 1_000_000);
+        const ohlcBars = body.candlesByTf?.[tf];
+        if (ohlcBars && ohlcBars.length > 0) {
+          liveAggregator.seedSeries(sym, tf, normalizeAndDedupeCandles(tf, ohlcBars));
         }
       }
+
+      // Only fall back to NSE line points when real OHLC bars are absent for a timeframe,
+      // or append strictly newer intraday points onto today's session.
+      if (liveAggregator.getSeries(sym, '1D').length === 0) {
+        for (const pt of body.daily ?? []) {
+          if (pt.value > 0) {
+            liveAggregator.ingestDailyTick(sym, pt.value, pt.ts, 100_000);
+          }
+        }
+      }
+      const latest1mTs = liveAggregator.getSeries(sym, '1m').slice(-1)[0]?.ts ?? 0;
+      const hasAnyIntraday = liveAggregator.getSeries(sym, '5m').length > 0;
       for (const pt of body.intraday ?? []) {
-        if (pt.value > 0) {
-          liveAggregator.ingestTick(sym, pt.value, pt.ts, 120_000);
+        if (pt.value <= 0) continue;
+        if (!hasAnyIntraday || pt.ts > latest1mTs) {
+          liveAggregator.ingestTick(sym, pt.value, pt.ts, 25_000);
         }
       }
+
       for (const tf of SUPPORTED_TIMEFRAMES) {
         const series = liveAggregator.getSeries(sym, tf);
         const indicators = computeIndicators(series);
@@ -240,6 +254,10 @@ async function main(): Promise<void> {
     const cacheMode: 'LIVE' | 'REPLAY' = envelope.mode === 'REPLAY' ? 'REPLAY' : 'LIVE';
 
     if (envelope.type === 'INDICES') {
+      // Do not synthesize post-close / pre-market candles when the cash market is CLOSED
+      if (envelope.mode === 'CLOSED') {
+        return;
+      }
       const indices = envelope.payload as IndexQuote[];
       const tsSec = Math.floor((Date.parse(envelope.sourceTimestamp) || Date.now()) / 1000);
 
@@ -254,7 +272,9 @@ async function main(): Promise<void> {
       const pipe = redis.pipeline();
       for (const idx of indices) {
         if (!idx.symbol || idx.last <= 0) continue;
-        const symUpper = idx.symbol.toUpperCase();
+        const rawUpper = idx.symbol.toUpperCase();
+        const symUpper =
+          rawUpper === 'NIFTY FINANCIAL SERVICES' ? 'NIFTY FIN SERVICE' : rawUpper;
         if (!TRACKED_INDEX_SYMBOLS.has(symUpper)) continue;
 
         const aggMap = agg.ingestTick(symUpper, idx.last, tsSec, 10000);
@@ -616,7 +636,11 @@ async function main(): Promise<void> {
        LIMIT 50`,
       [symbol, tf]
     );
-    return res.rows;
+    return res.rows.map((r) => ({
+      ...r,
+      candle_ts: Number(r.candle_ts),
+      confidence: Number(r.confidence)
+    }));
   });
 
   const shutdown = async () => {

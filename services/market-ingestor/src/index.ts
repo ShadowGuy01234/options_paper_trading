@@ -4,7 +4,9 @@ import pg from 'pg';
 import {
   REDIS_KEYS,
   ReplayControlSchema,
-  type TickEnvelope
+  type Candle,
+  type TickEnvelope,
+  type Timeframe
 } from '@paper-trade/shared';
 import { NseAdapter } from './nseAdapter.js';
 import { MacroPoller } from './macroPoller.js';
@@ -18,7 +20,88 @@ const NSE_POLL_INTERVAL_MS = Number(process.env.NSE_POLL_INTERVAL_MS ?? 3500);
 const MACRO_POLL_INTERVAL_MS = Number(process.env.MACRO_POLL_INTERVAL_MS ?? 45000);
 
 const SUBSCRIBED_CHAINS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY'];
-const BACKFILL_INDICES = ['NIFTY 50', 'NIFTY BANK', 'NIFTY FIN SERVICE'];
+const BACKFILL_SYMBOLS: Array<{ sym: string; yahoo: string }> = [
+  { sym: 'NIFTY 50', yahoo: '^NSEI' },
+  { sym: 'NIFTY BANK', yahoo: '^NSEBANK' },
+  { sym: 'NIFTY FIN SERVICE', yahoo: 'NIFTY_FIN_SERVICE.NS' }
+];
+const IST_OFFSET_SEC = 19800;
+
+async function fetchYahooOhlcBars(
+  symbol: string,
+  yahooTicker: string,
+  tf: Timeframe,
+  range: string,
+  interval: string
+): Promise<Candle[]> {
+  try {
+    const res = await fetch(
+      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooTicker)}?range=${range}&interval=${interval}`,
+      {
+        signal: AbortSignal.timeout(8000),
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; PaperTradeIngestor/1.0)',
+          Accept: 'application/json'
+        }
+      }
+    );
+    if (!res.ok) return [];
+    const json = (await res.json()) as {
+      chart?: {
+        result?: Array<{
+          timestamp?: number[];
+          indicators?: {
+            quote?: Array<{
+              open?: Array<number | null>;
+              high?: Array<number | null>;
+              low?: Array<number | null>;
+              close?: Array<number | null>;
+              volume?: Array<number | null>;
+            }>;
+          };
+        }>;
+      };
+    };
+    const result = json.chart?.result?.[0];
+    const timestamps = result?.timestamp ?? [];
+    const quote = result?.indicators?.quote?.[0];
+    if (!quote || timestamps.length === 0) return [];
+
+    const bars: Candle[] = [];
+    for (let i = 0; i < timestamps.length; i++) {
+      const ts = timestamps[i];
+      const o = quote.open?.[i];
+      const h = quote.high?.[i];
+      const l = quote.low?.[i];
+      const c = quote.close?.[i];
+      const v = quote.volume?.[i];
+      if (!ts || o == null || h == null || l == null || c == null || c <= 0) continue;
+      const barTs =
+        tf === '1D'
+          ? Math.floor((ts + IST_OFFSET_SEC) / 86400) * 86400 - IST_OFFSET_SEC
+          : ts;
+      const open = Number(o.toFixed(2));
+      const high = Number(h.toFixed(2));
+      const low = Number(l.toFixed(2));
+      const close = Number(c.toFixed(2));
+      const estVol = Math.max(25_000, Math.round(Math.max(1, high - low) * 2_500));
+      bars.push({
+        symbol,
+        timeframe: tf,
+        ts: barTs,
+        open,
+        high,
+        low,
+        close,
+        volume: v && v > 0 ? Math.round(v) : estVol,
+        isClosed: true
+      });
+    }
+    return bars;
+  } catch {
+    return [];
+  }
+}
 
 function parseNseIstTimestampIso(raw: string | undefined): string {
   // NSE /api/marketStatus often returns date-only tradeDate (e.g. "16-Dec-2026") without a clock time.
@@ -125,7 +208,7 @@ async function main(): Promise<void> {
     if (action === 'PLAY') replay.setPlaying(true);
     if (action === 'PAUSE') replay.setPlaying(false);
     if (action === 'RESTART') replay.restart();
-    if (action === 'STEP') {
+    if (action === 'STEP' || action === 'RESTART' || mode === 'REPLAY') {
       const batch = await replay.nextStep();
       for (const env of batch) {
         await publishEnvelope(redis, env);
@@ -136,16 +219,40 @@ async function main(): Promise<void> {
     return replay.getStatus();
   });
 
-  // Backfill latest real NSE 1D intraday + 1Y daily session points
+  // Backfill real multi-timeframe OHLCV (Yahoo) + latest NSE 1D intraday points
   const backfillLatestNse = async (): Promise<void> => {
-    for (const sym of BACKFILL_INDICES) {
+    for (const { sym, yahoo } of BACKFILL_SYMBOLS) {
       try {
-        const [intraday, daily] = await Promise.all([
-          nse.fetchIndexIntraday(sym, '1D'),
-          nse.fetchIndexIntraday(sym, '1Y')
+        const [bars1d, bars1h, bars15m, bars5m, bars1m, intraday, daily] = await Promise.all([
+          fetchYahooOhlcBars(sym, yahoo, '1D', '2y', '1d'),
+          fetchYahooOhlcBars(sym, yahoo, '1h', '60d', '1h'),
+          fetchYahooOhlcBars(sym, yahoo, '15m', '15d', '15m'),
+          fetchYahooOhlcBars(sym, yahoo, '5m', '5d', '5m'),
+          fetchYahooOhlcBars(sym, yahoo, '1m', '2d', '1m'),
+          nse.fetchIndexIntraday(sym, '1D').catch(() => []),
+          nse.fetchIndexIntraday(sym, '1Y').catch(() => [])
         ]);
-        if (intraday.length > 0 || daily.length > 0) {
-          const lastTs = intraday[intraday.length - 1]?.ts ?? daily[daily.length - 1]?.ts ?? Math.floor(Date.now() / 1000);
+        const candlesByTf: Partial<Record<Timeframe, Candle[]>> = {
+          '1D': bars1d,
+          '1h': bars1h,
+          '15m': bars15m,
+          '5m': bars5m,
+          '1m': bars1m
+        };
+        const hasAny =
+          bars1d.length > 0 ||
+          bars1h.length > 0 ||
+          bars15m.length > 0 ||
+          bars5m.length > 0 ||
+          bars1m.length > 0 ||
+          intraday.length > 0 ||
+          daily.length > 0;
+        if (hasAny) {
+          const lastTs =
+            bars1m[bars1m.length - 1]?.ts ??
+            intraday[intraday.length - 1]?.ts ??
+            bars1d[bars1d.length - 1]?.ts ??
+            Math.floor(Date.now() / 1000);
           await publishEnvelope(redis, {
             type: 'BACKFILL',
             symbol: sym,
@@ -153,12 +260,12 @@ async function main(): Promise<void> {
             sourceTimestamp: new Date(lastTs * 1000).toISOString(),
             ingestedAt: new Date().toISOString(),
             isStale: false,
-            payload: { intraday, daily }
+            payload: { candlesByTf, intraday, daily }
           });
           metricsCount++;
         }
       } catch (err) {
-        app.log.warn({ sym, err: (err as Error).message }, 'NSE backfill skipped');
+        app.log.warn({ sym, err: (err as Error).message }, 'Backfill skipped');
       }
     }
   };

@@ -61,6 +61,19 @@ function rangeToTimeframe(range: ChartRangeDefault): Timeframe {
   return '1D';
 }
 
+function matchesIndexSymbol(quoteSymbol: string, targetSymbol: string): boolean {
+  const q = quoteSymbol.toUpperCase();
+  const t = targetSymbol.toUpperCase();
+  if (q === t) return true;
+  if (
+    (t === 'NIFTY FIN SERVICE' || t === 'FINNIFTY') &&
+    (q === 'NIFTY FINANCIAL SERVICES' || q === 'NIFTY FIN SERVICE')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function prefsToEnabledTabs(p: WorkspacePrefs): RightDockTab[] {
   const tabs: RightDockTab[] = [];
   if (p.showPositionsOrders) tabs.push('POSITIONS');
@@ -168,39 +181,81 @@ export default function App() {
     setJournal(jrn);
   }, []);
 
-  const bootstrap = useCallback(async (isCancelled?: () => boolean) => {
-    const [rStatus, idxRes, macroRes, chRes, shiftsRes, pats, hits, alts] = await Promise.all([
-      api.getReplayStatus().catch(() => null),
-      api.getIndices().catch(() => ({ payload: [] })),
-      api.getMacro().catch(() => ({ payload: undefined })),
-      api.getOptionChain(chainSymbol, selectedExpiry).catch(() => null),
-      api.getOiShifts(chainSymbol).catch(() => [] as OiShiftSignal[]),
-      api.getPatterns().catch(() => []),
-      api.getPatternHits(activeSymbol, timeframe).catch(() => []),
-      api.getAiAlerts().catch(() => [])
-    ]);
+  // Initial session load (runs once on sign-in, not on every symbol/timeframe switch)
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    void (async () => {
+      const [rStatus, idxRes, macroRes, pats, alts] = await Promise.all([
+        api.getReplayStatus().catch(() => null),
+        api.getIndices().catch(() => ({ payload: [] })),
+        api.getMacro().catch(() => ({ payload: undefined })),
+        api.getPatterns().catch(() => []),
+        api.getAiAlerts().catch(() => [])
+      ]);
+      if (cancelled) return;
+      const resolvedMode: TradingMode = rStatus?.mode ?? 'REPLAY';
+      if (rStatus) setReplayStatus(rStatus);
+      else setReplayStatus({ mode: 'REPLAY', isPlaying: false, speed: 1, sessionDate: null, currentSeq: 0, totalSeq: 0, currentTimestamp: null });
+      if (idxRes?.payload) setIndices(idxRes.payload);
+      if (macroRes?.payload) setMacro(macroRes.payload);
+      setPatterns(pats);
+      setAlerts(alts);
+      await loadTradingState(resolvedMode).catch(() => undefined);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [token, loadTradingState]);
 
-    const resolvedMode: TradingMode = rStatus?.mode ?? 'REPLAY';
-    const cRes = await api.getCandles(activeSymbol, timeframe, 600, resolvedMode).catch(() => null);
-    if (isCancelled?.()) return;
+  const replayLoaded = replayStatus !== null;
 
-    if (rStatus) setReplayStatus(rStatus);
-    if (idxRes?.payload) setIndices(idxRes.payload);
-    if (macroRes?.payload) setMacro(macroRes.payload);
-    if (cRes) {
-      setCandles(cRes.candles);
-      setIndicators(cRes.indicators);
-    }
-    if (chRes) setChain(chRes);
-    const initialShifts = shiftsRes.length > 0 ? shiftsRes : (chRes?.recentOiShifts ?? []);
-    setOiShifts(initialShifts);
-    setPatterns(pats);
-    setPatternMarkers(
-      hits.map((h) => ({ ts: h.candle_ts, name: h.pattern_name, direction: h.direction }))
-    );
-    setAlerts(alts);
-    await loadTradingState(resolvedMode).catch(() => undefined);
-  }, [activeSymbol, chainSymbol, selectedExpiry, timeframe, loadTradingState]);
+  // Chart candles + pattern hits loader (clears stale symbol/tf data immediately so charts never mix symbols)
+  useEffect(() => {
+    if (!token || !replayLoaded) return;
+    let cancelled = false;
+    setCandles([]);
+    setIndicators([]);
+    setPatternMarkers([]);
+    void (async () => {
+      const [cRes, hits] = await Promise.all([
+        api.getCandles(activeSymbol, timeframe, 600, mode).catch(() => null),
+        api.getPatternHits(activeSymbol, timeframe).catch(() => [])
+      ]);
+      if (cancelled) return;
+      if (cRes) {
+        setCandles(cRes.candles);
+        setIndicators(cRes.indicators);
+      }
+      setPatternMarkers(
+        hits
+          .map((h) => ({ ts: Number(h.candle_ts), name: h.pattern_name, direction: h.direction }))
+          .filter((m) => Number.isFinite(m.ts))
+      );
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [token, replayLoaded, activeSymbol, timeframe, mode]);
+
+  // Option chain + OI shifts loader (runs on chainSymbol / expiry / mode changes, not timeframe switches)
+  useEffect(() => {
+    if (!token || !replayLoaded) return;
+    let cancelled = false;
+    void (async () => {
+      const [chRes, shiftsRes] = await Promise.all([
+        api.getOptionChain(chainSymbol, selectedExpiry).catch(() => null),
+        api.getOiShifts(chainSymbol).catch(() => [] as OiShiftSignal[])
+      ]);
+      if (cancelled) return;
+      if (chRes) setChain(chRes);
+      const initialShifts = shiftsRes.length > 0 ? shiftsRes : (chRes?.recentOiShifts ?? []);
+      setOiShifts(initialShifts);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [token, replayLoaded, chainSymbol, selectedExpiry, mode]);
 
   const activeSymbolRef = useRef(activeSymbol);
   const chainSymbolRef = useRef(chainSymbol);
@@ -236,14 +291,44 @@ export default function App() {
       .catch(() => undefined);
   }, [token]);
 
+  // REST polling fallback when WebSocket is disconnected so Replay & Live never freeze
   useEffect(() => {
-    if (!token) return;
+    if (!token || wsConnected || !replayLoaded) return;
     let cancelled = false;
-    void bootstrap(() => cancelled);
+    const poll = async () => {
+      const sym = activeSymbolRef.current;
+      const tf = timeframeRef.current;
+      const cSym = chainSymbolRef.current;
+      const exp = selectedExpiryRef.current;
+      const m = modeRef.current;
+      const [rStatus, idxRes, cRes, chRes] = await Promise.all([
+        api.getReplayStatus().catch(() => null),
+        api.getIndices().catch(() => null),
+        api.getCandles(sym, tf, 600, m).catch(() => null),
+        api.getOptionChain(cSym, exp).catch(() => null)
+      ]);
+      if (cancelled) return;
+      if (rStatus) setReplayStatus(rStatus);
+      if (idxRes?.payload) setIndices(idxRes.payload);
+      if (cRes && sym === activeSymbolRef.current && tf === timeframeRef.current) {
+        setCandles(cRes.candles);
+        setIndicators(cRes.indicators);
+      }
+      if (chRes && cSym === chainSymbolRef.current) {
+        setChain(chRes);
+        if (chRes.recentOiShifts && chRes.recentOiShifts.length > 0) {
+          setOiShifts(chRes.recentOiShifts);
+        }
+      }
+    };
+    const id = window.setInterval(() => {
+      void poll();
+    }, 2500);
     return () => {
       cancelled = true;
+      window.clearInterval(id);
     };
-  }, [token, bootstrap]);
+  }, [token, wsConnected, replayLoaded]);
 
   useEffect(() => {
     if (!token) return;
@@ -345,7 +430,7 @@ export default function App() {
   }, [rightTab]);
 
   const activeIdx = useMemo(
-    () => indices.find((i) => i.symbol.toUpperCase() === activeSymbol.toUpperCase()),
+    () => indices.find((i) => matchesIndexSymbol(i.symbol, activeSymbol)),
     [indices, activeSymbol]
   );
 
@@ -363,10 +448,13 @@ export default function App() {
   }, [positions, chain]);
 
   const handleSelectSymbol = (nextSymbol: string) => {
+    if (nextSymbol === activeSymbol) return;
     setActiveSymbol(nextSymbol);
     setSelectedExpiry(undefined);
     setSelectedLeg(null);
     setActiveBreakeven(null);
+    setChain(null);
+    setOiShifts([]);
   };
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
@@ -518,12 +606,20 @@ export default function App() {
         setReplayStatus(next);
         if (body.action === 'RESTART') {
           setOiShifts([]);
+          setCandles([]);
+          setIndicators([]);
         }
-        const cRes = await api.getCandles(activeSymbol, timeframe, 600, next.mode).catch(() => null);
+        const [cRes, idxRes, chRes] = await Promise.all([
+          api.getCandles(activeSymbol, timeframe, 600, next.mode).catch(() => null),
+          api.getIndices().catch(() => null),
+          api.getOptionChain(chainSymbol, selectedExpiry).catch(() => null)
+        ]);
         if (cRes) {
           setCandles(cRes.candles);
           setIndicators(cRes.indicators);
         }
+        if (idxRes?.payload) setIndices(idxRes.payload);
+        if (chRes) setChain(chRes);
         await loadTradingState(next.mode);
       }}
       wsConnected={wsConnected}

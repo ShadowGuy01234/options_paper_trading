@@ -104,7 +104,16 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
     }
   });
 
-  app.addHook('onResponse', async (req, reply) => {
+  app.addHook('onSend', async (req, reply, payload) => {
+    const start = (req as { startHr?: bigint }).startHr;
+    if (start && !req.url.startsWith('/ws')) {
+      const ms = Number(process.hrtime.bigint() - start) / 1_000_000;
+      reply.header('x-response-time-ms', ms.toFixed(2));
+    }
+    return payload;
+  });
+
+  app.addHook('onResponse', async (req) => {
     const start = (req as { startHr?: bigint }).startHr;
     if (start) {
       const ms = Number(process.hrtime.bigint() - start) / 1_000_000;
@@ -112,7 +121,6 @@ export function buildGatewayApp(deps: GatewayDeps): FastifyInstance {
       metrics.latenciesMs[metrics.latencyCursor] = ms;
       metrics.latencyCursor = (metrics.latencyCursor + 1) % LATENCY_CAP;
       if (metrics.latencyCount < LATENCY_CAP) metrics.latencyCount++;
-      reply.header('x-response-time-ms', ms.toFixed(2));
     }
   });
 

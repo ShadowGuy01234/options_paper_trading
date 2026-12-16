@@ -16,10 +16,20 @@ import type { ChartTheme } from '../chart/CandleWorkspace';
 import { formatInr } from '../ui/Primitives';
 
 const SYMBOLS = [
-  { label: 'NIFTY 50', short: 'NIFTY' },
-  { label: 'NIFTY BANK', short: 'BANKNIFTY' },
-  { label: 'NIFTY FIN SERVICE', short: 'FINNIFTY' }
+  { label: 'NIFTY 50', short: 'NIFTY', aliases: ['NIFTY 50'] },
+  { label: 'NIFTY BANK', short: 'BANKNIFTY', aliases: ['NIFTY BANK'] },
+  {
+    label: 'NIFTY FIN SERVICE',
+    short: 'FINNIFTY',
+    aliases: ['NIFTY FIN SERVICE', 'NIFTY FINANCIAL SERVICES']
+  }
 ] as const;
+
+function findIndexQuote(indices: IndexQuote[], targetLabel: string): IndexQuote | undefined {
+  const entry = SYMBOLS.find((s) => s.label === targetLabel);
+  const aliases = entry ? entry.aliases : [targetLabel.toUpperCase()];
+  return indices.find((i) => aliases.includes(i.symbol.toUpperCase() as never));
+}
 
 export function WorkspaceShell({
   username,
@@ -81,7 +91,7 @@ export function WorkspaceShell({
     ...SYMBOLS.map((s) => ({
       symbol: s.label,
       tag: s.short,
-      quote: indices.find((i) => i.symbol.toUpperCase() === s.label)
+      quote: findIndexQuote(indices, s.label)
     })),
     ...(macro?.assets ?? []).slice(0, 6).map((m) => ({
       symbol: m.label,
@@ -319,9 +329,9 @@ export function WorkspaceShell({
       </header>
 
       {/* Secondary Market Ticker Tape Strip (mirrors screenshot index + commodity ribbon) */}
-      <div className="h-9 px-4 bg-surface border-b border-hairline flex items-center gap-5 overflow-x-auto text-xs shrink-0 no-scrollbar">
+      <div className="h-9 px-4 bg-surface border-b border-hairline flex items-center gap-4 overflow-x-auto text-xs shrink-0 no-scrollbar">
         {SYMBOLS.map((s) => {
-          const idx = indices.find((i) => i.symbol.toUpperCase() === s.label);
+          const idx = findIndexQuote(indices, s.label);
           const selected = activeSymbol === s.label;
           return (
             <button
@@ -356,7 +366,7 @@ export function WorkspaceShell({
         )}
 
         {showMacro &&
-          (macro?.assets ?? []).slice(0, 4).map((m) => (
+          (macro?.assets ?? []).slice(0, 3).map((m) => (
           <button
             key={m.ticker}
             onClick={onOpenMacro}

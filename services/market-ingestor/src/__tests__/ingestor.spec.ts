@@ -152,4 +152,33 @@ describe('@paper-trade/market-ingestor', () => {
       global.fetch = origFetch;
     }
   });
+
+  it('keeps replay currentSeq within 1..totalSeq on restart and normalizes FINNIFTY index name', async () => {
+    const replay = new ReplayDriver();
+    const query = vi
+      .fn()
+      .mockResolvedValueOnce({ rows: [{ session_date: '2026-12-15' }] })
+      .mockResolvedValueOnce({
+        rows: [
+          { seq: 2140, recorded_at: '2026-12-15T03:45:00Z' },
+          { seq: 2141, recorded_at: '2026-12-15T03:50:00Z' }
+        ]
+      });
+
+    await replay.loadFromDb({ query } as never);
+    expect(replay.getStatus().totalSeq).toBe(2);
+    expect(replay.getStatus().currentSeq).toBe(1);
+    replay.restart();
+    expect(replay.getStatus().currentSeq).toBe(1);
+
+    const adapter = new NseAdapter() as unknown as {
+      getJson: ReturnType<typeof vi.fn>;
+      fetchAllIndices: NseAdapter['fetchAllIndices'];
+    };
+    adapter.getJson = vi.fn().mockResolvedValue({
+      data: [{ index: 'NIFTY FINANCIAL SERVICES', last: 28859.9, percentChange: -0.41 }]
+    });
+    const quotes = await adapter.fetchAllIndices();
+    expect(quotes[0]?.symbol).toBe('NIFTY FIN SERVICE');
+  });
 });
