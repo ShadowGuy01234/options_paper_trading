@@ -22,6 +22,10 @@ interface SeedBar {
   volume: number;
 }
 
+function istDayBucket(tsSec: number): number {
+  return Math.floor((tsSec + IST_OFFSET_SEC) / 86400) * 86400 - IST_OFFSET_SEC;
+}
+
 function aggregatePointsToBars(
   points: Array<{ ts: number; value: number }>,
   intervalSec: number
@@ -29,7 +33,7 @@ function aggregatePointsToBars(
   const map = new Map<number, SeedBar>();
   for (const pt of points) {
     if (pt.value <= 0) continue;
-    const bucket = Math.floor(pt.ts / intervalSec) * intervalSec;
+    const bucket = intervalSec === 86400 ? istDayBucket(pt.ts) : Math.floor(pt.ts / intervalSec) * intervalSec;
     const existing = map.get(bucket);
     if (!existing) {
       map.set(bucket, {
@@ -90,8 +94,8 @@ async function fetchYahooDailyBars(yahooTicker: string, range = '2y'): Promise<S
       const c = quote.close?.[i];
       const v = quote.volume?.[i];
       if (!ts || o == null || h == null || l == null || c == null || c <= 0) continue;
-      // Align daily candle timestamp to midnight UTC of that trading date
-      const dayBucket = Math.floor(ts / 86400) * 86400;
+      // Align daily candle timestamp to IST midnight (00:00 IST) to match CandleAggregator 1D buckets
+      const dayBucket = istDayBucket(ts);
       bars.push({
         tsSec: dayBucket,
         open: Number(o.toFixed(2)),

@@ -21,7 +21,11 @@ const SUBSCRIBED_CHAINS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY'];
 const BACKFILL_INDICES = ['NIFTY 50', 'NIFTY BANK', 'NIFTY FIN SERVICE'];
 
 function parseNseIstTimestampIso(raw: string | undefined): string {
-  if (!raw) return new Date().toISOString();
+  // NSE /api/marketStatus often returns date-only tradeDate (e.g. "16-Dec-2026") without a clock time.
+  // Only trust raw if it actually includes HH:MM; otherwise use current live UTC time so ticks bucket to the live minute.
+  if (!raw || !/\d{1,2}:\d{2}/.test(raw)) {
+    return new Date().toISOString();
+  }
   const parsed = Date.parse(`${raw.trim()} GMT+0530`);
   if (!Number.isNaN(parsed)) return new Date(parsed).toISOString();
   const fallback = Date.parse(raw);

@@ -1,10 +1,11 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ColorType,
   CrosshairMode,
   createChart,
   LineStyle,
   PriceScaleMode,
+  TickMarkType,
   type IChartApi,
   type IPriceLine,
   type ISeriesApi,
@@ -87,6 +88,30 @@ const IST_TIME = new Intl.DateTimeFormat('en-IN', {
   hour: '2-digit',
   minute: '2-digit',
   hour12: false
+});
+
+const IST_DAY_MONTH = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata',
+  day: '2-digit',
+  month: 'short'
+});
+
+const IST_MONTH_YEAR = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata',
+  month: 'short',
+  year: '2-digit'
+});
+
+const IST_YEAR = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata',
+  year: 'numeric'
+});
+
+const IST_DATE_FULL = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata',
+  day: '2-digit',
+  month: 'short',
+  year: 'numeric'
 });
 
 const IST_CLOCK = new Intl.DateTimeFormat('en-IN', {
@@ -328,30 +353,42 @@ export const CandleWorkspace = memo(function CandleWorkspace({
   const loadedCountRef = useRef<number>(0);
   const loadedFirstTsRef = useRef<number | null>(null);
   const loadedLastTsRef = useRef<number | null>(null);
+  const loadedIndMetaRef = useRef<{
+    key: string;
+    flags: string;
+    count: number;
+    firstTs: number | null;
+    lastTs: number | null;
+  }>({ key: '', flags: '', count: 0, firstTs: null, lastTs: null });
+  const lastMarkerSigRef = useRef<string>('');
   const suppressRangeSaveRef = useRef<boolean>(false);
   const isPointerHoldingRef = useRef<boolean>(false);
   const pendingQuickRangeRef = useRef<number | null>(null);
   const viewportStoreRef = useRef<Record<string, SavedViewport>>(readStoredViewports());
 
-  const candlesRef = useRef<Candle[]>(candles);
-  const indicatorsRef = useRef<IndicatorSnapshot[]>(indicators);
+  const cleanCandles = useMemo(() => sanitizeCandles(candles), [candles]);
+  const cleanIndicators = useMemo(() => sanitizeIndicators(indicators), [indicators]);
+
+  const candlesRef = useRef<Candle[]>(cleanCandles);
+  const indicatorsRef = useRef<IndicatorSnapshot[]>(cleanIndicators);
   const candleMapRef = useRef<Map<number, Candle>>(new Map());
   const indMapRef = useRef<Map<number, IndicatorSnapshot>>(new Map());
   const persistTimerRef = useRef<number | null>(null);
-  candlesRef.current = candles;
-  indicatorsRef.current = indicators;
+  const overlayRafRef = useRef<number | null>(null);
+  candlesRef.current = cleanCandles;
+  indicatorsRef.current = cleanIndicators;
 
   useEffect(() => {
     const cm = new Map<number, Candle>();
-    for (const c of candles) cm.set(c.ts, c);
+    for (const c of cleanCandles) cm.set(c.ts, c);
     candleMapRef.current = cm;
-  }, [candles]);
+  }, [cleanCandles]);
 
   useEffect(() => {
     const im = new Map<number, IndicatorSnapshot>();
-    for (const i of indicators) im.set(i.ts, i);
+    for (const i of cleanIndicators) im.set(i.ts, i);
     indMapRef.current = im;
-  }, [indicators]);
+  }, [cleanIndicators]);
 
   const [symbolMenuOpen, setSymbolMenuOpen] = useState(false);
   const [indMenuOpen, setIndMenuOpen] = useState(false);
@@ -410,6 +447,9 @@ export const CandleWorkspace = memo(function CandleWorkspace({
   const pendingMeasureRef = useRef(pendingMeasure);
   const symbolRef = useRef(symbol);
   const timeframeRef = useRef(timeframe);
+  const showVolRef = useRef(showVol);
+  const themeRef = useRef(theme);
+  const hasSvgOverlaysRef = useRef(false);
 
   activeToolRef.current = activeTool;
   magnetOnRef.current = magnetOn;
@@ -420,6 +460,24 @@ export const CandleWorkspace = memo(function CandleWorkspace({
   pendingMeasureRef.current = pendingMeasure;
   symbolRef.current = symbol;
   timeframeRef.current = timeframe;
+  showVolRef.current = showVol;
+  themeRef.current = theme;
+  hasSvgOverlaysRef.current =
+    showOverlays &&
+    (trends.length > 0 ||
+      pendingTrend !== null ||
+      measure !== null ||
+      pendingMeasure !== null ||
+      (rangeStart !== null && rangeEnd !== null));
+
+  const scheduleOverlaySync = useCallback(() => {
+    if (!hasSvgOverlaysRef.current) return;
+    if (overlayRafRef.current !== null) return;
+    overlayRafRef.current = window.requestAnimationFrame(() => {
+      overlayRafRef.current = null;
+      setOverlayTick((n) => n + 1);
+    });
+  }, []);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -460,7 +518,9 @@ export const CandleWorkspace = memo(function CandleWorkspace({
             pinned: holdPositionRef.current
           });
         }
+        scrolledAwayRef.current = false;
         setScrolledAway(false);
+        scheduleOverlaySync();
       } finally {
         requestAnimationFrame(() => {
           suppressRangeSaveRef.current = false;
@@ -490,6 +550,8 @@ export const CandleWorkspace = memo(function CandleWorkspace({
   const resetToAutoAndLatest = () => {
     const chart = chartRef.current;
     if (!chart) return;
+    holdPositionRef.current = false;
+    scrolledAwayRef.current = false;
     setHoldPosition(false);
     setScrolledAway(false);
     setAutoScale(true);
@@ -505,6 +567,7 @@ export const CandleWorkspace = memo(function CandleWorkspace({
   const toggleHoldPosition = () => {
     setHoldPosition((prev) => {
       const next = !prev;
+      holdPositionRef.current = next;
       const chart = chartRef.current;
       if (chart) {
         chart.timeScale().applyOptions({
@@ -595,15 +658,32 @@ export const CandleWorkspace = memo(function CandleWorkspace({
         rightOffset: 10,
         barSpacing: 12,
         minBarSpacing: 3.5,
-        timeVisible: true,
+        timeVisible: timeframeRef.current !== '1D',
         secondsVisible: false,
         shiftVisibleRangeOnNewBar: true,
-        tickMarkFormatter: (time: Time) =>
-          typeof time === 'number' ? IST_TIME.format(new Date(time * 1000)) : ''
+        tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) => {
+          if (typeof time !== 'number') return '';
+          const d = new Date(time * 1000);
+          if (tickMarkType === TickMarkType.Year) {
+            return IST_YEAR.format(d);
+          }
+          if (tickMarkType === TickMarkType.Month) {
+            return IST_MONTH_YEAR.format(d);
+          }
+          if (timeframeRef.current === '1D' || tickMarkType === TickMarkType.DayOfMonth) {
+            return IST_DAY_MONTH.format(d);
+          }
+          return IST_TIME.format(d);
+        }
       },
       localization: {
-        timeFormatter: (time: Time) =>
-          typeof time === 'number' ? IST_DATE_TIME.format(new Date(time * 1000)) : ''
+        timeFormatter: (time: Time) => {
+          if (typeof time !== 'number') return '';
+          const d = new Date(time * 1000);
+          return timeframeRef.current === '1D'
+            ? IST_DATE_FULL.format(d)
+            : `${IST_DATE_TIME.format(d)} IST`;
+        }
       },
       handleScroll: {
         mouseWheel: true,
@@ -693,7 +773,13 @@ export const CandleWorkspace = memo(function CandleWorkspace({
         const r = chart.timeScale().getVisibleLogicalRange();
         if (isValidLogicalRange(r) && candlesRef.current.length > 0) {
           const away = r.to < candlesRef.current.length - 1.5;
-          setScrolledAway(away);
+          if (away !== scrolledAwayRef.current) {
+            scrolledAwayRef.current = away;
+            setScrolledAway(away);
+            chart.timeScale().applyOptions({
+              shiftVisibleRangeOnNewBar: !away && !holdPositionRef.current
+            });
+          }
           persistViewport(symbolRef.current, timeframeRef.current, {
             from: r.from,
             to: r.to,
@@ -710,15 +796,18 @@ export const CandleWorkspace = memo(function CandleWorkspace({
 
     chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
       if (disposed) return;
-      setOverlayTick((n) => n + 1);
+      scheduleOverlaySync();
       if (suppressRangeSaveRef.current || !isValidLogicalRange(range)) return;
       const total = candlesRef.current.length;
       if (total > 0) {
         const away = range.to < total - 1.5;
-        setScrolledAway(away);
-        chart.timeScale().applyOptions({
-          shiftVisibleRangeOnNewBar: !away && !holdPositionRef.current
-        });
+        if (away !== scrolledAwayRef.current) {
+          scrolledAwayRef.current = away;
+          setScrolledAway(away);
+          chart.timeScale().applyOptions({
+            shiftVisibleRangeOnNewBar: !away && !holdPositionRef.current
+          });
+        }
         persistViewport(symbolRef.current, timeframeRef.current, {
           from: range.from,
           to: range.to,
@@ -858,10 +947,10 @@ export const CandleWorkspace = memo(function CandleWorkspace({
           const prev = chart.timeScale().getVisibleLogicalRange();
           suppressRangeSaveRef.current = true;
           chart.applyOptions({ width: w, height: h });
-          if (isValidLogicalRange(prev)) {
+          if (isValidLogicalRange(prev) && candlesRef.current.length > 0) {
             chart.timeScale().setVisibleLogicalRange(prev);
           }
-          setOverlayTick((n) => n + 1);
+          scheduleOverlaySync();
         } catch {
           // ignore transient resize errors
         } finally {
@@ -875,18 +964,35 @@ export const CandleWorkspace = memo(function CandleWorkspace({
 
     return () => {
       disposed = true;
+      if (persistTimerRef.current !== null) {
+        window.clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+      if (overlayRafRef.current !== null) {
+        window.cancelAnimationFrame(overlayRafRef.current);
+        overlayRafRef.current = null;
+      }
       el.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);
       ro.disconnect();
       chart.remove();
       chartRef.current = null;
+      candleSeriesRef.current = null;
+      volSeriesRef.current = null;
+      ema9Ref.current = null;
+      ema21Ref.current = null;
+      vwapRef.current = null;
+      bbUpperRef.current = null;
+      bbLowerRef.current = null;
       loadedSeriesKeyRef.current = '';
       loadedCountRef.current = 0;
       loadedFirstTsRef.current = null;
       loadedLastTsRef.current = null;
+      loadedIndMetaRef.current = { key: '', flags: '', count: 0, firstTs: null, lastTs: null };
+      lastMarkerSigRef.current = '';
     };
-  }, [persistViewport]);
+  }, [persistViewport, scheduleOverlaySync]);
 
   // Dynamically re-theme chart without losing viewport position
   useEffect(() => {
@@ -928,19 +1034,51 @@ export const CandleWorkspace = memo(function CandleWorkspace({
     });
   }, [theme]);
 
-  // Clear stale hover state on symbol/timeframe switch
+  // Update timeScale visibility & axis formatting when timeframe switches (1D vs intraday)
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    chart.timeScale().applyOptions({
+      timeVisible: timeframe !== '1D',
+      secondsVisible: false
+    });
+  }, [timeframe]);
+
+  // Clear stale hover state & range pins on symbol/timeframe switch
   useEffect(() => {
     setHoverBar(null);
+    setRangeStart(null);
+    setRangeEnd(null);
   }, [symbol, timeframe]);
 
-  // Sync candle + volume data while strictly holding/preserving user's scrolled or held position
+  // Sync volume visibility / theme colors independently without touching candles or viewport
+  useEffect(() => {
+    const vs = volSeriesRef.current;
+    if (!vs) return;
+    const palette = themeColors(theme);
+    const bars = candlesRef.current;
+    if (bars.length === 0) {
+      vs.setData([]);
+      return;
+    }
+    vs.setData(
+      showVol
+        ? bars.map((c) => ({
+            time: c.ts as UTCTimestamp,
+            value: Number.isFinite(c.volume) ? c.volume : 0,
+            color: c.close >= c.open ? palette.volUp : palette.volDown
+          }))
+        : []
+    );
+  }, [showVol, theme]);
+
+  // Sync candle + volume data without jumping or fighting user zoom/pan
   useEffect(() => {
     const chart = chartRef.current;
     const cs = candleSeriesRef.current;
     const vs = volSeriesRef.current;
     if (!chart || !cs || !vs) return;
 
-    const cleanCandles = sanitizeCandles(candles);
     if (cleanCandles.length === 0) {
       cs.setData([]);
       vs.setData([]);
@@ -950,7 +1088,8 @@ export const CandleWorkspace = memo(function CandleWorkspace({
       return;
     }
 
-    const palette = themeColors(theme);
+    const palette = themeColors(themeRef.current);
+    const volOn = showVolRef.current;
     const seriesKey = `${symbol}:${timeframe}`;
     const isNewSeries = loadedSeriesKeyRef.current !== seriesKey;
     const shouldHold =
@@ -959,17 +1098,23 @@ export const CandleWorkspace = memo(function CandleWorkspace({
 
     const firstTs = cleanCandles[0]!.ts;
     const lastTs = cleanCandles[cleanCandles.length - 1]!.ts;
-    const isDifferentDataset =
-      loadedFirstTsRef.current !== firstTs ||
-      loadedLastTsRef.current === null ||
-      lastTs < loadedLastTsRef.current;
+    const prevFirstTs = loadedFirstTsRef.current;
+    const prevLastTs = loadedLastTsRef.current;
 
-    const isFullReset =
+    // Disjoint dataset: symbol/tf switch, replay restart/jump backward, or completely non-overlapping reload
+    const isDisjoint =
       isNewSeries ||
-      isDifferentDataset ||
       loadedCountRef.current === 0 ||
-      cleanCandles.length < loadedCountRef.current ||
-      cleanCandles.length - loadedCountRef.current > 2;
+      prevFirstTs === null ||
+      prevLastTs === null ||
+      lastTs < prevLastTs ||
+      firstTs > prevLastTs;
+
+    // Full reset only when dataset is disjoint or jumped by more than 3 bars (e.g. background tab catch-up)
+    const isFullReset =
+      isDisjoint ||
+      cleanCandles.length < loadedCountRef.current - 1 ||
+      cleanCandles.length - loadedCountRef.current > 3;
 
     suppressRangeSaveRef.current = true;
     try {
@@ -984,7 +1129,7 @@ export const CandleWorkspace = memo(function CandleWorkspace({
           }))
         );
         vs.setData(
-          showVol
+          volOn
             ? cleanCandles.map((c) => ({
                 time: c.ts as UTCTimestamp,
                 value: Number.isFinite(c.volume) ? c.volume : 0,
@@ -993,30 +1138,54 @@ export const CandleWorkspace = memo(function CandleWorkspace({
             : []
         );
 
-        if (isNewSeries || isDifferentDataset) {
+        if (isDisjoint) {
           const pendingBars = pendingQuickRangeRef.current;
           pendingQuickRangeRef.current = null;
           const saved = viewportStoreRef.current[seriesKey];
+          const savedInBounds =
+            isValidLogicalRange(saved) &&
+            saved.to > 1 &&
+            saved.from < cleanCandles.length - 2 &&
+            saved.to - saved.from >= 4 &&
+            (saved.pinned || saved.to >= cleanCandles.length - 12);
+
           if (pendingBars !== null) {
             const visible = Math.min(pendingBars, cleanCandles.length);
             chart.timeScale().setVisibleLogicalRange({
               from: Math.max(-2, cleanCandles.length - visible),
               to: cleanCandles.length + 8
             });
-            setScrolledAway(false);
-          } else if (isValidLogicalRange(saved)) {
+            scrolledAwayRef.current = false;
+            scrolledAwayRef.current = false;
+        setScrolledAway(false);
+        scheduleOverlaySync();
+            chart.timeScale().applyOptions({ shiftVisibleRangeOnNewBar: !holdPositionRef.current });
+          } else if (savedInBounds && saved) {
             chart.timeScale().setVisibleLogicalRange({ from: saved.from, to: saved.to });
-            setScrolledAway(saved.to < cleanCandles.length - 1.5);
-            if (saved.pinned) setHoldPosition(true);
+            const away = saved.to < cleanCandles.length - 1.5;
+            scrolledAwayRef.current = away;
+            setScrolledAway(away);
+            const nextHold = Boolean(saved.pinned);
+            if (isNewSeries) {
+              holdPositionRef.current = nextHold;
+              setHoldPosition(nextHold);
+            }
+            chart.timeScale().applyOptions({
+              shiftVisibleRangeOnNewBar: !away && !(isNewSeries ? nextHold : holdPositionRef.current)
+            });
           } else {
             const visible = Math.min(60, cleanCandles.length);
             chart.timeScale().setVisibleLogicalRange({
               from: Math.max(-2, cleanCandles.length - visible),
               to: cleanCandles.length + 8
             });
-            setScrolledAway(false);
+            scrolledAwayRef.current = false;
+            scrolledAwayRef.current = false;
+        setScrolledAway(false);
+        scheduleOverlaySync();
+            chart.timeScale().applyOptions({ shiftVisibleRangeOnNewBar: !holdPositionRef.current });
           }
-        } else if (shouldHold && isValidLogicalRange(prevRange)) {
+        } else if (shouldHold && !isPointerHoldingRef.current && isValidLogicalRange(prevRange)) {
           chart.timeScale().setVisibleLogicalRange(prevRange);
         }
 
@@ -1025,6 +1194,24 @@ export const CandleWorkspace = memo(function CandleWorkspace({
         loadedFirstTsRef.current = firstTs;
         loadedLastTsRef.current = lastTs;
       } else {
+        // If a new bar just started, finalize the previous bar first so its final H/L/C/V is exact
+        if (lastTs > prevLastTs && cleanCandles.length >= 2) {
+          const prevBar = cleanCandles[cleanCandles.length - 2]!;
+          cs.update({
+            time: prevBar.ts as UTCTimestamp,
+            open: prevBar.open,
+            high: prevBar.high,
+            low: prevBar.low,
+            close: prevBar.close
+          });
+          if (volOn) {
+            vs.update({
+              time: prevBar.ts as UTCTimestamp,
+              value: Number.isFinite(prevBar.volume) ? prevBar.volume : 0,
+              color: prevBar.close >= prevBar.open ? palette.volUp : palette.volDown
+            });
+          }
+        }
         const last = cleanCandles[cleanCandles.length - 1]!;
         cs.update({
           time: last.ts as UTCTimestamp,
@@ -1033,20 +1220,18 @@ export const CandleWorkspace = memo(function CandleWorkspace({
           low: last.low,
           close: last.close
         });
-        if (showVol) {
+        if (volOn) {
           vs.update({
             time: last.ts as UTCTimestamp,
             value: Number.isFinite(last.volume) ? last.volume : 0,
             color: last.close >= last.open ? palette.volUp : palette.volDown
           });
         }
-        if (shouldHold && isValidLogicalRange(prevRange)) {
-          chart.timeScale().setVisibleLogicalRange(prevRange);
-        }
         loadedCountRef.current = cleanCandles.length;
+        loadedFirstTsRef.current = firstTs;
         loadedLastTsRef.current = lastTs;
       }
-      setOverlayTick((n) => n + 1);
+      scheduleOverlaySync();
     } catch (err) {
       console.error('[CandleWorkspace] chart data sync error:', err);
     } finally {
@@ -1054,81 +1239,137 @@ export const CandleWorkspace = memo(function CandleWorkspace({
         suppressRangeSaveRef.current = false;
       });
     }
-  }, [candles, symbol, timeframe, showVol, theme]);
+  }, [cleanCandles, symbol, timeframe, scheduleOverlaySync]);
 
-  // Separate effect for indicator overlays so toggling indicators NEVER resets candles or viewport!
+  // Separate effect for indicator overlays: uses incremental .update() on live ticks & never touches timeScale
   useEffect(() => {
-    const chart = chartRef.current;
     const e9 = ema9Ref.current;
     const e21 = ema21Ref.current;
     const vw = vwapRef.current;
     const bu = bbUpperRef.current;
     const bl = bbLowerRef.current;
-    if (!chart || !e9 || !e21 || !vw || !bu || !bl) return;
+    if (!e9 || !e21 || !vw || !bu || !bl) return;
 
-    const prev = chart.timeScale().getVisibleLogicalRange();
-    const cleanInds = sanitizeIndicators(indicators);
-    suppressRangeSaveRef.current = true;
+    const seriesKey = `${symbol}:${timeframe}`;
+    const flags = `${showOverlays ? 1 : 0}${showEma ? 1 : 0}${showVwap ? 1 : 0}${showBb ? 1 : 0}`;
+    const prevMeta = loadedIndMetaRef.current;
+
+    if (cleanIndicators.length === 0) {
+      e9.setData([]);
+      e21.setData([]);
+      vw.setData([]);
+      bu.setData([]);
+      bl.setData([]);
+      loadedIndMetaRef.current = { key: seriesKey, flags, count: 0, firstTs: null, lastTs: null };
+      return;
+    }
+
+    const firstTs = cleanIndicators[0]!.ts;
+    const lastTs = cleanIndicators[cleanIndicators.length - 1]!.ts;
+    const canIncrementalUpdate =
+      prevMeta.key === seriesKey &&
+      prevMeta.flags === flags &&
+      prevMeta.count > 0 &&
+      prevMeta.lastTs !== null &&
+      lastTs >= prevMeta.lastTs &&
+      cleanIndicators.length >= prevMeta.count - 1 &&
+      cleanIndicators.length - prevMeta.count <= 2;
+
     try {
-      e9.setData(
-        showEma && showOverlays
-          ? cleanInds
-              .filter((i) => typeof i.ema9 === 'number' && Number.isFinite(i.ema9))
-              .map((i) => ({ time: i.ts as UTCTimestamp, value: i.ema9! }))
-          : []
-      );
-      e21.setData(
-        showEma && showOverlays
-          ? cleanInds
-              .filter((i) => typeof i.ema21 === 'number' && Number.isFinite(i.ema21))
-              .map((i) => ({ time: i.ts as UTCTimestamp, value: i.ema21! }))
-          : []
-      );
-      vw.setData(
-        showVwap && showOverlays
-          ? cleanInds
-              .filter((i) => typeof i.vwap === 'number' && Number.isFinite(i.vwap))
-              .map((i) => ({ time: i.ts as UTCTimestamp, value: i.vwap! }))
-          : []
-      );
-      bu.setData(
-        showBb && showOverlays
-          ? cleanInds
-              .filter((i) => typeof i.bb?.upper === 'number' && Number.isFinite(i.bb.upper))
-              .map((i) => ({ time: i.ts as UTCTimestamp, value: i.bb!.upper }))
-          : []
-      );
-      bl.setData(
-        showBb && showOverlays
-          ? cleanInds
-              .filter((i) => typeof i.bb?.lower === 'number' && Number.isFinite(i.bb.lower))
-              .map((i) => ({ time: i.ts as UTCTimestamp, value: i.bb!.lower }))
-          : []
-      );
-      if (isValidLogicalRange(prev)) chart.timeScale().setVisibleLogicalRange(prev);
+      if (canIncrementalUpdate) {
+        const tail =
+          lastTs > prevMeta.lastTs! && cleanIndicators.length >= 2
+            ? cleanIndicators.slice(-2)
+            : cleanIndicators.slice(-1);
+        for (const item of tail) {
+          if (showOverlays && showEma) {
+            if (typeof item.ema9 === 'number' && Number.isFinite(item.ema9)) {
+              e9.update({ time: item.ts as UTCTimestamp, value: item.ema9 });
+            }
+            if (typeof item.ema21 === 'number' && Number.isFinite(item.ema21)) {
+              e21.update({ time: item.ts as UTCTimestamp, value: item.ema21 });
+            }
+          }
+          if (showOverlays && showVwap && typeof item.vwap === 'number' && Number.isFinite(item.vwap)) {
+            vw.update({ time: item.ts as UTCTimestamp, value: item.vwap });
+          }
+          if (showOverlays && showBb) {
+            if (typeof item.bb?.upper === 'number' && Number.isFinite(item.bb.upper)) {
+              bu.update({ time: item.ts as UTCTimestamp, value: item.bb.upper });
+            }
+            if (typeof item.bb?.lower === 'number' && Number.isFinite(item.bb.lower)) {
+              bl.update({ time: item.ts as UTCTimestamp, value: item.bb.lower });
+            }
+          }
+        }
+      } else {
+        e9.setData(
+          showEma && showOverlays
+            ? cleanIndicators
+                .filter((i) => typeof i.ema9 === 'number' && Number.isFinite(i.ema9))
+                .map((i) => ({ time: i.ts as UTCTimestamp, value: i.ema9! }))
+            : []
+        );
+        e21.setData(
+          showEma && showOverlays
+            ? cleanIndicators
+                .filter((i) => typeof i.ema21 === 'number' && Number.isFinite(i.ema21))
+                .map((i) => ({ time: i.ts as UTCTimestamp, value: i.ema21! }))
+            : []
+        );
+        vw.setData(
+          showVwap && showOverlays
+            ? cleanIndicators
+                .filter((i) => typeof i.vwap === 'number' && Number.isFinite(i.vwap))
+                .map((i) => ({ time: i.ts as UTCTimestamp, value: i.vwap! }))
+            : []
+        );
+        bu.setData(
+          showBb && showOverlays
+            ? cleanIndicators
+                .filter((i) => typeof i.bb?.upper === 'number' && Number.isFinite(i.bb.upper))
+                .map((i) => ({ time: i.ts as UTCTimestamp, value: i.bb!.upper }))
+            : []
+        );
+        bl.setData(
+          showBb && showOverlays
+            ? cleanIndicators
+                .filter((i) => typeof i.bb?.lower === 'number' && Number.isFinite(i.bb.lower))
+                .map((i) => ({ time: i.ts as UTCTimestamp, value: i.bb!.lower }))
+            : []
+        );
+      }
+      loadedIndMetaRef.current = {
+        key: seriesKey,
+        flags,
+        count: cleanIndicators.length,
+        firstTs,
+        lastTs
+      };
     } catch (err) {
       console.error('[CandleWorkspace] indicator sync error:', err);
-    } finally {
-      requestAnimationFrame(() => {
-        suppressRangeSaveRef.current = false;
-      });
     }
-  }, [indicators, showEma, showVwap, showBb, showOverlays]);
+  }, [cleanIndicators, symbol, timeframe, showEma, showVwap, showBb, showOverlays]);
 
   // Pattern markers + movement-triggered OI shift markers + range pins
   useEffect(() => {
     const cs = candleSeriesRef.current;
     if (!cs) return;
-    if (!showOverlays || candles.length === 0) {
-      cs.setMarkers([]);
+    if (!showOverlays || cleanCandles.length === 0) {
+      if (lastMarkerSigRef.current !== '') {
+        cs.setMarkers([]);
+        lastMarkerSigRef.current = '';
+      }
       return;
     }
 
+    const minTs = cleanCandles[0]!.ts;
+    const maxTs = cleanCandles[cleanCandles.length - 1]!.ts;
     const p = themeColors(theme);
     const markers: SeriesMarker<Time>[] = [];
     const seenPatternTs = new Set<number>();
     for (const m of patternMarkers) {
-      if (seenPatternTs.has(m.ts)) continue;
+      if (m.ts < minTs || m.ts > maxTs || seenPatternTs.has(m.ts)) continue;
       seenPatternTs.add(m.ts);
       markers.push({
         time: m.ts as UTCTimestamp,
@@ -1140,11 +1381,11 @@ export const CandleWorkspace = memo(function CandleWorkspace({
       });
     }
 
-    if (showOiShifts && oiShifts.length > 0 && candles.length > 0) {
+    if (showOiShifts && oiShifts.length > 0) {
       const seenOiKey = new Set<string>();
       for (const sig of oiShifts) {
-        const barTs = snapTsToCandle(sig.ts, candles);
-        if (barTs === null) continue;
+        const barTs = snapTsToCandle(sig.ts, cleanCandles);
+        if (barTs === null || barTs < minTs || barTs > maxTs) continue;
         const dedupKey = `${barTs}:${sig.kind}:${sig.strike}`;
         if (seenOiKey.has(dedupKey)) continue;
         seenOiKey.add(dedupKey);
@@ -1187,11 +1428,17 @@ export const CandleWorkspace = memo(function CandleWorkspace({
       const validMarkers = markers
         .filter((m) => Number.isFinite(Number(m.time)))
         .sort((a, b) => Number(a.time) - Number(b.time));
-      cs.setMarkers(validMarkers);
+      const sig = validMarkers
+        .map((m) => `${m.time}:${m.text ?? ''}:${m.color ?? ''}:${m.position}`)
+        .join('|');
+      if (sig !== lastMarkerSigRef.current) {
+        lastMarkerSigRef.current = sig;
+        cs.setMarkers(validMarkers);
+      }
     } catch (err) {
       console.error('[CandleWorkspace] setMarkers error:', err);
     }
-  }, [patternMarkers, oiShifts, candles, showOiShifts, rangeStart, rangeEnd, showOverlays, theme]);
+  }, [patternMarkers, oiShifts, cleanCandles, showOiShifts, rangeStart, rangeEnd, showOverlays, theme]);
 
   // Dynamic OI Reversal Levels & Wall Lines (renders ONLY on detected movement or when OI Walls enabled)
   useEffect(() => {
@@ -1333,10 +1580,15 @@ export const CandleWorkspace = memo(function CandleWorkspace({
     chart.priceScale('right').applyOptions({ mode: scaleMode, autoScale });
   }, [scaleMode, autoScale]);
 
-  const activeBar = hoverBar?.candle ?? candles[candles.length - 1];
-  const activeInd = hoverBar?.ind ?? indicators[indicators.length - 1];
+  const activeBar = hoverBar?.candle ?? cleanCandles[cleanCandles.length - 1];
+  const activeInd = hoverBar?.ind ?? cleanIndicators[cleanIndicators.length - 1];
   const barDiff = activeBar ? activeBar.close - activeBar.open : 0;
   const barPct = activeBar && activeBar.open ? (barDiff / activeBar.open) * 100 : 0;
+  const activeBarLabel = activeBar
+    ? timeframe === '1D'
+      ? IST_DATE_FULL.format(new Date(activeBar.ts * 1000))
+      : `${IST_DATE_TIME.format(new Date(activeBar.ts * 1000))} IST`
+    : '';
 
   const coordX = (ts: number): number | null => {
     const chart = chartRef.current;
@@ -1392,8 +1644,8 @@ export const CandleWorkspace = memo(function CandleWorkspace({
     if (x1 === null || y1 === null || x2 === null || y2 === null) return null;
     const diff = activeMeasure.p2 - activeMeasure.p1;
     const pct = activeMeasure.p1 ? (diff / activeMeasure.p1) * 100 : 0;
-    const i1 = candles.findIndex((c) => c.ts === activeMeasure.ts1);
-    const i2 = candles.findIndex((c) => c.ts === activeMeasure.ts2);
+    const i1 = cleanCandles.findIndex((c) => c.ts === activeMeasure.ts1);
+    const i2 = cleanCandles.findIndex((c) => c.ts === activeMeasure.ts2);
     const bars = i1 >= 0 && i2 >= 0 ? Math.abs(i2 - i1) + 1 : 0;
     return {
       left: Math.min(x1, x2),
@@ -1630,7 +1882,9 @@ export const CandleWorkspace = memo(function CandleWorkspace({
               ? 'Click start candle on chart'
               : rangeEnd === null
                 ? 'Click end candle on chart'
-                : `${IST_TIME.format(new Date(rangeStart * 1000))} → ${IST_TIME.format(new Date(rangeEnd * 1000))} IST`}
+                : timeframe === '1D'
+                  ? `${IST_DATE_FULL.format(new Date(rangeStart * 1000))} → ${IST_DATE_FULL.format(new Date(rangeEnd * 1000))}`
+                  : `${IST_DATE_TIME.format(new Date(rangeStart * 1000))} → ${IST_DATE_TIME.format(new Date(rangeEnd * 1000))} IST`}
           </Badge>
           {rangeStart !== null && rangeEnd !== null && (
             <>
@@ -1775,6 +2029,9 @@ export const CandleWorkspace = memo(function CandleWorkspace({
                 <span className="font-sans font-semibold text-ink-primary">
                   {symbol} · {timeframe} · NSE
                 </span>
+                {activeBarLabel && (
+                  <span className="text-ink-muted">{activeBarLabel}</span>
+                )}
                 <span className="w-2 h-2 rounded-full bg-bull inline-block" />
                 <span className="text-ink-muted">
                   O<span className={barDiff >= 0 ? 'text-bull-text' : 'text-bear-text'}>{formatPriceNum(activeBar.open)}</span>

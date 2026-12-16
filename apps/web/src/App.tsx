@@ -292,7 +292,7 @@ export default function App() {
               if (upd.candle.ts === last.ts) {
                 return [...prev.slice(0, -1), upd.candle];
               }
-              return [...prev.slice(-599), upd.candle];
+              return [...prev.slice(-1499), upd.candle];
             });
             if (upd.indicator) {
               setIndicators((prev) => {
@@ -301,7 +301,7 @@ export default function App() {
                 if (upd.indicator!.ts === last.ts) {
                   return [...prev.slice(0, -1), upd.indicator!];
                 }
-                return [...prev.slice(-599), upd.indicator!];
+                return [...prev.slice(-1499), upd.indicator!];
               });
             }
           }
@@ -587,18 +587,17 @@ export default function App() {
             toTs,
             question
           });
+          const fmtRangeTs = (tsSec: number) =>
+            new Date(tsSec * 1000).toLocaleString('en-IN', {
+              timeZone: 'Asia/Kolkata',
+              day: '2-digit',
+              month: 'short',
+              ...(timeframe === '1D'
+                ? { year: 'numeric' }
+                : { hour: '2-digit', minute: '2-digit', hour12: false })
+            });
           setRangeResult({
-            label: `${activeSymbol} ${timeframe} · ${new Date(fromTs * 1000).toLocaleTimeString('en-IN', {
-              timeZone: 'Asia/Kolkata',
-              hour: '2-digit',
-              minute: '2-digit',
-              hour12: false
-            })} → ${new Date(toTs * 1000).toLocaleTimeString('en-IN', {
-              timeZone: 'Asia/Kolkata',
-              hour: '2-digit',
-              minute: '2-digit',
-              hour12: false
-            })} IST`,
+            label: `${activeSymbol} ${timeframe} · ${fmtRangeTs(fromTs)} → ${fmtRangeTs(toTs)}${timeframe === '1D' ? '' : ' IST'}`,
             text: res.text
           });
           setRightTab('AI');

@@ -31,7 +31,26 @@ const DATABASE_URL =
 const RISK_FREE_RATE = Number(process.env.RISK_FREE_RATE ?? DEFAULT_RISK_FREE_RATE);
 const STREAM_GROUP = 'analytics_group';
 const STREAM_CONSUMER = 'analytics-1';
-const TRACKED_INDEX_SYMBOLS = new Set([
+const IST_OFFSET_SEC = 19800;
+
+function normalizeCandleTs(tf: Timeframe, tsSec: number): number {
+  return tf === '1D'
+    ? Math.floor((tsSec + IST_OFFSET_SEC) / 86400) * 86400 - IST_OFFSET_SEC
+    : tsSec;
+}
+
+function normalizeAndDedupeCandles(tf: Timeframe, rows: Candle[]): Candle[] {
+  const map = new Map<number, Candle>();
+  for (const c of rows) {
+    const normTs = normalizeCandleTs(tf, c.ts);
+    const prev = map.get(normTs);
+    if (!prev || c.high - c.low >= prev.high - prev.low) {
+      map.set(normTs, { ...c, ts: normTs });
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => a.ts - b.ts);
+}
+  const TRACKED_INDEX_SYMBOLS = new Set([
   'NIFTY 50',
   'NIFTY BANK',
   'NIFTY FIN SERVICE',
@@ -139,7 +158,7 @@ async function main(): Promise<void> {
 
   for (const [k, bars] of grouped.entries()) {
     const [symbol, tf] = k.split('::') as [string, Timeframe];
-    replayAggregator.seedSeries(symbol, tf, bars);
+    replayAggregator.seedSeries(symbol, tf, normalizeAndDedupeCandles(tf, bars));
     const series = replayAggregator.getSeries(symbol, tf);
     const indicators = computeIndicators(series);
     const payload = JSON.stringify({
@@ -438,8 +457,9 @@ async function main(): Promise<void> {
            ORDER BY ts DESC LIMIT $3`,
           [symbol, tf, limit]
         );
-        series = dbRes.rows
-          .map((r) => ({
+        series = normalizeAndDedupeCandles(
+          tf,
+          dbRes.rows.map((r) => ({
             symbol: r.symbol,
             timeframe: r.timeframe,
             ts: Math.floor(new Date(r.ts).getTime() / 1000),
@@ -451,7 +471,7 @@ async function main(): Promise<void> {
             vwap: r.vwap !== null ? Number(r.vwap) : undefined,
             isClosed: r.is_closed
           }))
-          .reverse();
+        );
       }
       const sliced = series.slice(-limit);
       return {

@@ -215,4 +215,22 @@ describe('@paper-trade/analytics-service', () => {
     const signals = tracker.evaluate(cFlip);
     expect(signals.some((s) => s.strike === 25800 && s.kind === 'FLOOR_TO_CEILING' && s.direction === 'BEARISH')).toBe(true);
   });
+
+  it('buckets 1D candles strictly by IST calendar day (00:00 IST)', () => {
+    const agg = new CandleAggregator();
+    const openIst = Math.floor(Date.parse('2026-12-15T09:15:00+05:30') / 1000);
+    const closeIst = Math.floor(Date.parse('2026-12-15T15:30:00+05:30') / 1000);
+    const nextDayIst = Math.floor(Date.parse('2026-12-16T09:15:00+05:30') / 1000);
+
+    agg.ingestDailyTick('NIFTY 50', 25800, openIst, 1000);
+    agg.ingestDailyTick('NIFTY 50', 25920, closeIst, 2000);
+    agg.ingestDailyTick('NIFTY 50', 25950, nextDayIst, 1500);
+
+    const series = agg.getSeries('NIFTY 50', '1D');
+    expect(series).toHaveLength(2);
+    expect(series[0]?.ts).toBe(Math.floor(Date.parse('2026-12-15T00:00:00+05:30') / 1000));
+    expect(series[0]?.open).toBe(25800);
+    expect(series[0]?.close).toBe(25920);
+    expect(series[1]?.ts).toBe(Math.floor(Date.parse('2026-12-16T00:00:00+05:30') / 1000));
+  });
 });
